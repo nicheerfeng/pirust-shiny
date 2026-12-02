@@ -112,7 +112,6 @@ class Workbench:
         self.picker_dirs = reactive.value([])
         self.picker_drives = reactive.value([])
         self.picker_error = reactive.value("")
-        self.delete_pending = reactive.value("")
         self.project_edit_path = reactive.value("")
         self.queued: dict[str, list[tuple[str, list[dict], str]]] = {}
 
@@ -125,9 +124,25 @@ class Workbench:
         with reactive.isolate():
             return value.get()
 
-    def read_input(self, input_id: str, default: str = "") -> str:
-        with reactive.isolate():
+    def input_value(self, input_id: str, default: str = "") -> str:
+        """读一个可能尚未存在的输入，并保留响应式依赖（供输出函数使用）。"""
+        try:
             value = getattr(self.input, input_id)()
+        except Exception:
+            return default
+        return str(value or default)
+
+    def read_input(self, input_id: str, default: str = "") -> str:
+        """读一个可能还没被客户端发送过的输入。
+
+        不存在的 key 会让 Shiny 抛出 SilentException 而静默取消整个输出，
+        所以这里必须当作“没有值”处理。
+        """
+        try:
+            with reactive.isolate():
+                value = getattr(self.input, input_id)()
+        except Exception:
+            return default
         return str(value or default)
 
     def touch_sidebar(self) -> None:

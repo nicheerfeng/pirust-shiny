@@ -34,6 +34,7 @@
 .workspace-list,
 .workspace-preview,
 .branch-list {
+	min-height: 18rem;
 	max-height: 60vh;
 	overflow: auto;
 	padding: 0.5rem;
@@ -126,4 +127,29 @@ html[data-workspace-font="large"] #chat_draft {
 	.branch-row {
 		flex-wrap: wrap;
 	}
+}
+
+.workspace-empty {
+	padding: 1.2rem 0.8rem;
+	color: var(--bs-secondary-color);
+	font-size: 0.82rem;
+}
+
+.workspace-tools code {
+	font-size: 0.8rem;
+	color: var(--bs-secondary-color);
+}
+
+.workspace-preview pre {
+	background: var(--bs-tertiary-bg);
+	border-radius: 0.4rem;
+	padding: 0.6rem 0.7rem;
+	font-size: 0.8rem;
+	line-height: 1.55;
+}
+
+.workspace-preview strong {
+	font-size: 0.82rem;
+	color: var(--bs-secondary-color);
+	font-weight: 600;
 }

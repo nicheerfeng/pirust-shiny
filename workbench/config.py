@@ -264,11 +264,20 @@ class _NoRedirect(HTTPRedirectHandler):
 def check_model(model_key: str) -> str:
     provider, separator, model = model_key.partition("/")
     config = providers().get(provider, {})
-    if not separator or not any(item.get("id") == model for item in config.get("models", [])):
+    if not separator or not any(
+        item.get("id") == model for item in config.get("models", [])
+    ):
         raise ValueError("请选择一个已配置的模型")
     address = str(config.get("baseUrl") or "").rstrip("/")
     parsed = urlsplit(address)
-    if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError("服务地址无效")
     key = str(config.get("apiKey") or "")
     headers = {"Content-Type": "application/json"}
@@ -291,7 +300,12 @@ def check_model(model_key: str) -> str:
         raise ValueError("该服务商的协议不支持连通性检查")
     if key and protocol != "anthropic-messages":
         headers["Authorization"] = f"Bearer {key}"
-    request = Request(address + suffix, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    request = Request(
+        address + suffix,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
     start = monotonic()
     try:
         with build_opener(_NoRedirect()).open(request, timeout=12) as response:
@@ -637,13 +651,18 @@ def appearance() -> dict[str, str]:
     return {
         "density": "compact" if saved.get("density") == "compact" else "normal",
         "font": "large" if saved.get("font") == "large" else "normal",
-        "language": str(saved["language"]) if saved.get("language") in ("en", "zh-Hant") else "zh-Hans",
+        "language": str(saved["language"])
+        if saved.get("language") in ("en", "zh-Hant")
+        else "zh-Hans",
     }
 
 
 def save_appearance(density: str, font: str, language: str) -> None:
-    if (density not in {"normal", "compact"} or font not in {"normal", "large"}
-            or language not in {"zh-Hans", "zh-Hant", "en"}):
+    if (
+        density not in {"normal", "compact"}
+        or font not in {"normal", "large"}
+        or language not in {"zh-Hans", "zh-Hant", "en"}
+    ):
         raise ValueError("无效的外观设置")
     settings = read_object(DEFAULTS)
     settings["appearance"] = {"density": density, "font": font, "language": language}

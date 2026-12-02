@@ -722,6 +722,11 @@ def store_uploads(thread_key: str, uploads: list[dict]) -> list[dict]:
 # ── 导出、删除与正文检索 ──────────────────────────────────────────────────────
 
 
+def set_archived(thread_id: str, archived: bool) -> Thread:
+    """归档只改索引标记：存档、附件、项目目录都不动。"""
+    return update(thread_id, archived=1 if archived else 0)
+
+
 def delete_thread(thread: Thread) -> None:
     """删除一个会话：目录进回收站，索引行移除。"""
     folder = directory(thread)

@@ -13,3 +13,4 @@ pi-rust/bin/
 
 # 参考项目（独立仓库，不并入本仓库）
 pi-web/
+.playwright-cli/

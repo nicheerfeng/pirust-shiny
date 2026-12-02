@@ -94,9 +94,10 @@ def register(wb: Workbench) -> None:
         ui.modal_show(
             ui.modal(
                 ui.output_ui("workspace_files"),
-                title=base.name or str(base),
+                title=f"项目文件 · {base.name or base}",
                 size="xl",
                 easy_close=True,
+                footer=ui.modal_button("关闭"),
             ),
             session=session,
         )
@@ -230,6 +231,7 @@ def register(wb: Workbench) -> None:
                         )
                         for name, is_dir in files.get()
                     ],
+                    ui.div("此目录为空", class_="workspace-empty") if not files.get() else None,
                     class_="workspace-list",
                 ),
                 ui.div(ui.strong(selected.get()), body, class_="workspace-preview"),
@@ -242,6 +244,7 @@ def register(wb: Workbench) -> None:
     async def open_branches() -> None:
         sid = str(wb.read(wb.active_sid) or "")
         if not sid or sid.startswith("draft:"):
+            wb.list_status.set("先打开一个有历史的会话，再查看分支")
             return
         try:
             thread = data.get(native_thread_id(sid))

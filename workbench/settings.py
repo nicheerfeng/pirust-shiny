@@ -454,12 +454,9 @@ def register_settings(wb: Workbench) -> None:
     @output
     @render.ui
     def settings_panel() -> Any:
-        open_settings = bool(wb.settings_open.get())
-        if not open_settings:
-            return None
         wb.sidebar_revision.get()
         return build_settings(
-            open=True,
+            open=bool(wb.settings_open.get()),
             providers=providers(),
             runners=discover_runners(),
             runner_selected=runner_choice(),
@@ -469,7 +466,7 @@ def register_settings(wb: Workbench) -> None:
             provider_selected=wb.provider_selected.get(),
             provider_mode=wb.provider_mode.get(),
             status=wb.settings_status.get(),
-            section=wb.read_input("settings_section", "runner"),
+            section=wb.input_value("settings_section", "runner"),
             appearance=appearance(),
             model_options={
                 f"{item['provider']}/{item['id']}": f"{item['name']} · {item['provider']}"

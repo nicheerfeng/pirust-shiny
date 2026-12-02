@@ -77,6 +77,47 @@
 	}
 	window.nbSubmitDraft = submit;
 
+	let quoteTimer;
+
+	function removeQuoteButton() {
+		document.querySelector(".quote-pop")?.remove();
+	}
+
+	function showQuoteButton() {
+		const selection = window.getSelection();
+		const text = selection?.toString().trim() || "";
+		const node = selection?.anchorNode?.parentElement;
+		if (!text || text.length > 4000 || !node?.closest(".nb-msg-body")) {
+			removeQuoteButton();
+			return;
+		}
+		const rect = selection.getRangeAt(0).getBoundingClientRect();
+		let button = document.querySelector(".quote-pop");
+		if (!button) {
+			button = document.createElement("button");
+			button.type = "button";
+			button.className = "quote-pop";
+			button.textContent = "引用到输入框";
+			button.addEventListener("mousedown", (event) => event.preventDefault());
+			button.addEventListener("click", () => {
+				const quote = window.getSelection()?.toString().trim();
+				if (quote) {
+					const newline = String.fromCharCode(10);
+					const quoted = quote
+						.split(newline)
+						.map((line) => `> ${line}`)
+						.join(newline);
+					insert(newline + quoted + newline + newline);
+				}
+
+				removeQuoteButton();
+			});
+			document.body.append(button);
+		}
+		button.style.left = `${Math.min(rect.left, window.innerWidth - 170)}px`;
+		button.style.top = `${Math.max(8, rect.top - 38)}px`;
+	}
+
 	function bind() {
 		if (!window.Shiny?.addCustomMessageHandler) {
 			document.addEventListener("shiny:connected", bind, { once: true });
@@ -85,12 +126,21 @@
 		const shiny = window.Shiny;
 		let language = "zh-Hans";
 		function translateLabels() {
-			const key = language === "en" ? "languageEn" : language === "zh-Hant" ? "languageHant" : "languageHans";
+			const key =
+				language === "en"
+					? "languageEn"
+					: language === "zh-Hant"
+						? "languageHant"
+						: "languageHans";
 			for (const label of document.querySelectorAll("[data-language-hans]")) {
 				label.textContent = label.dataset[key];
 			}
 		}
-		window.jQuery?.(document).on("shiny:value", () => requestAnimationFrame(translateLabels));
+		if (window.jQuery) {
+			window
+				.jQuery(document)
+				.on("shiny:value", () => requestAnimationFrame(translateLabels));
+		}
 		shiny.addCustomMessageHandler("workspace_appearance", (message) => {
 			language = message.language || "zh-Hans";
 			document.documentElement.lang = language;
@@ -208,19 +258,6 @@
 				});
 			if (!event.target.closest?.("#workbench-completions, #chat_draft"))
 				close();
-			const control = event.target.closest?.("[data-workspace-quote]");
-			if (!control) return;
-			const selection = window.getSelection();
-			const quote = selection?.toString().trim().slice(0, 4000);
-			const source = selection?.anchorNode?.parentElement?.closest(".nb-msg");
-			if (quote && source && source.contains(selection.focusNode)) {
-				insert(
-					`\n${quote
-						.split("\n")
-						.map((line) => `> ${line}`)
-						.join("\n")}\n\n`,
-				);
-			}
 		});
 		let dragged = null;
 		document.addEventListener("dragstart", (event) => {
@@ -252,10 +289,11 @@
 		document.addEventListener("dragend", () => {
 			dragged = null;
 		});
-		document.addEventListener("mousedown", (event) => {
-			if (event.target.closest?.("[data-workspace-quote]"))
-				event.preventDefault();
+		document.addEventListener("selectionchange", () => {
+			clearTimeout(quoteTimer);
+			quoteTimer = setTimeout(showQuoteButton, 120);
 		});
+		window.addEventListener("scroll", removeQuoteButton, true);
 	}
 	bind();
 })();

@@ -10,6 +10,38 @@
 		hasThread: false,
 		buttonId: "chat_compose_action",
 	};
+	function jumpButton(host) {
+		const stage = host?.closest(".nb-chat-stage") || host?.parentElement;
+		if (!stage) return null;
+		let button = stage.querySelector(".nb-jump-latest");
+		if (!button) {
+			button = document.createElement("button");
+			button.type = "button";
+			button.className = "nb-jump-latest";
+			button.textContent = "↓ 有新内容";
+			button.addEventListener("click", () => {
+				const state = [...threads.values()].find((item) =>
+					item.el.classList.contains("is-active"),
+				);
+				if (state) {
+					state.followBottom = true;
+					state.el.scrollTop = state.el.scrollHeight;
+				}
+				button.classList.remove("is-visible");
+			});
+			stage.append(button);
+		}
+		return button;
+	}
+
+	function refreshJumpButton(state) {
+		const active = state.el.classList.contains("is-active");
+		const button = jumpButton(state.el.closest(".nb-chat-stage")?.querySelector(".nb-chat-host"));
+		if (!button) return;
+		const behind = state.el.scrollHeight - state.el.scrollTop - state.el.clientHeight > 120;
+		button.classList.toggle("is-visible", active && behind && !state.followBottom);
+	}
+
 	function isNearBottom(el) {
 		return el.scrollHeight - el.scrollTop - el.clientHeight < 72;
 	}
@@ -51,6 +83,15 @@
 		el.dataset.sid = sid;
 		host.appendChild(el);
 		state = { el: el, scrollTop: 0, followBottom: true, streamEl: null };
+		// 用户自己滚动时停止跟随，并让「有新内容」浮标接管
+		el.addEventListener(
+			"scroll",
+			() => {
+				state.followBottom = isNearBottom(el);
+				refreshJumpButton(state);
+			},
+			{ passive: true },
+		);
 		threads.set(sid, state);
 		return state;
 	}
@@ -180,6 +221,7 @@
 		while (box.firstChild) state.el.appendChild(box.firstChild);
 		state.streamEl = null;
 		if (active && (keepBottom || state.followBottom)) scrollToBottom(state.el);
+		refreshJumpButton(state);
 	}
 	function patchToken(state, token, turnId) {
 		const active = state.el.classList.contains("is-active");

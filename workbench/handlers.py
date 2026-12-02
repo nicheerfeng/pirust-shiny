@@ -13,7 +13,7 @@ from shiny import reactive, render, ui
 
 from .agent import native_thread_id, provider_sid
 from .config import remember
-from .data import delete_thread
+from .data import set_archived
 from .data import export_json, export_markdown
 from .data import fork as fork_thread_data
 from .data import get as get_thread
@@ -88,7 +88,16 @@ def register(wb: Workbench) -> None:
         action = str(payload.get("action") or "")
         if not sid or sid.startswith("draft:"):
             return
-        if action == "archive":
+        if action == "unarchive":
+            try:
+                await asyncio.to_thread(set_archived, native_thread_id(sid), False)
+                wb.refresh_threads()
+                wb.list_status.set("已恢复")
+                await wb.activate(sid)
+            except (ValueError, OSError) as exc:
+                wb.list_status.set(f"恢复失败：{exc}")
+            wb.touch_sidebar()
+        elif action == "archive":
             try:
                 service = wb.pool.get(sid)
                 if service is not None:
@@ -109,56 +118,6 @@ def register(wb: Workbench) -> None:
             await fork(wb, sid)
         elif action in {"export", "export_json"}:
             await export(wb, sid, as_json=action == "export_json")
-        elif action == "delete":
-            wb.delete_pending.set(sid)
-            ui.modal_show(
-                ui.modal(
-                    ui.p(f"删除会话「{wb.runtime.thread_title(sid, '该会话')}」？"),
-                    ui.p(
-                        "会话目录会移入回收站，可还原；索引条目会被移除。",
-                        class_="settings-block-desc",
-                    ),
-                    title="删除会话",
-                    easy_close=True,
-                    footer=ui.div(
-                        ui.modal_button("取消"),
-                        ui.input_action_button(
-                            "thread_delete_yes", "删除", class_="btn-danger"
-                        ),
-                    ),
-                ),
-                session=session,
-            )
-
-    @reactive.effect
-    @reactive.event(input.thread_delete_yes)
-    async def thread_delete_yes() -> None:
-        sid = wb.delete_pending.get()
-        wb.delete_pending.set("")
-        if not sid:
-            return
-        try:
-            if wb.runtime.is_generating(sid):
-                raise ValueError("请先停止该会话的运行")
-            row = get_thread(native_thread_id(sid))
-            service = wb.pool.get(sid)
-            if service is not None:
-                await service.disconnect()
-                wb.pool.drop(sid)
-            await asyncio.to_thread(delete_thread, row)
-        except (ValueError, OSError, RuntimeError) as exc:
-            wb.list_status.set(f"删除失败：{exc}")
-            return
-        finally:
-            ui.modal_remove()
-        wb.runtime.drop_session(sid)
-        if wb.read(wb.active_sid) == sid:
-            wb.active_sid.set("")
-            wb.active_title.set("新会话")
-            await wb.push_renderer("switch", placeholder_text="请选择会话")
-        wb.refresh_threads()
-        wb.list_status.set("已删除，目录在回收站")
-        wb.touch_sidebar()
 
     async def export(target: Workbench, sid: str, *, as_json: bool = False) -> None:
         try:
@@ -374,18 +333,26 @@ def register(wb: Workbench) -> None:
     @output
     @render.ui
     def search_panel() -> Any:
-        return build_search_panel(open=wb.search_open.get())
+        return build_search_panel(
+            open=wb.search_open.get(),
+            scope=wb.input_value("search_scope", "active"),
+        )
 
     @output
     @render.ui
     def sidebar_threads() -> Any:
         wb.sidebar_revision.get()
+        scope = wb.input_value("search_scope", "active")
         keyword = ""
         hits: list[dict] = []
         if wb.search_open.get():
             keyword = str(input.thread_search() or "").strip().lower()
             if len(keyword) >= 2:
-                hits = search_hits(wb, keyword)
+                archived_ids = {native_thread_id(row.sid) for row in wb.archived_list.get()}
+                hits = [
+                    {**hit, "archived": hit.get("id") in archived_ids}
+                    for hit in search_hits(wb, keyword)
+                ]
         return build_sidebar(
             threads=wb.thread_list.get(),
             archived=wb.archived_list.get(),
@@ -396,6 +363,7 @@ def register(wb: Workbench) -> None:
             collapsed=wb.project_collapsed.get(),
             expanded=wb.threads_expanded.get(),
             loading=bool(wb.threads_loading.get()),
+            scope=scope,
             hits=hits,
         )
 

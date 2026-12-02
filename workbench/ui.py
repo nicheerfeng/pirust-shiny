@@ -18,7 +18,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from htmltools import HTMLDependency
 from shiny import ui
 
 from .config import THINKING_LEVELS, project_groups
@@ -32,7 +31,12 @@ TITLE = "选择项目目录"
 
 
 def localized(text: str, english: str, traditional: str) -> Any:
-    return ui.span(text, data_language_en=english, data_language_hant=traditional, data_language_hans=text)
+    return ui.span(
+        text,
+        data_language_en=english,
+        data_language_hant=traditional,
+        data_language_hans=text,
+    )
 
 
 def read_asset(filename: str) -> str:
@@ -104,15 +108,26 @@ def total_tokens(value: Any) -> int:
 # ── 侧栏 ──────────────────────────────────────────────────────────────────────
 
 
-def thread_row(item: ThreadMeta, active_sid: str, runtime: ChatRuntime) -> Any:
+def thread_state(runtime: ChatRuntime, sid: str) -> Any:
+    """运行态只用动效表达：运行中是滑动竖条，载入中是呼吸点，空闲不占位。"""
+    if runtime.is_generating(sid):
+        return ui.div(ui.div(class_="thread-state-bar"), class_="thread-state is-run")
+    if runtime.is_loading(sid):
+        return ui.div(
+            *[ui.span(class_="thread-state-dot") for _ in range(3)],
+            class_="thread-state is-load",
+        )
+    return None
+
+
+def thread_row(
+    item: ThreadMeta,
+    active_sid: str,
+    runtime: ChatRuntime,
+    *,
+    archived: bool = False,
+) -> Any:
     active = " active" if item.sid == active_sid else ""
-    badge_text = (
-        "RUN"
-        if runtime.is_generating(item.sid)
-        else "LOAD"
-        if runtime.is_loading(item.sid)
-        else "Done"
-    )
 
     def row_action(name: str, icon: str, title: str) -> Any:
         return ui.tags.button(
@@ -143,17 +158,26 @@ def thread_row(item: ThreadMeta, active_sid: str, runtime: ChatRuntime) -> Any:
             onclick=f"Shiny.setInputValue('thread_select', '{item.sid}', {{priority: 'event'}})",
         ),
         ui.div(
-            row_action("rename", "bi bi-pencil", "重命名"),
-            row_action("fork", "bi bi-git", "从末尾分叉"),
-            row_action("export", "bi bi-box-arrow-down", "导出 Markdown"),
-            row_action("export_json", "bi bi-filetype-json", "导出结构化会话"),
-            row_action("archive", "bi bi-archive", "归档"),
-            row_action("delete", "bi bi-trash3", "删除（进回收站）"),
+            *(
+                (
+                    row_action("unarchive", "bi bi-arrow-counterclockwise", "恢复到项目"),
+                    row_action("export", "bi bi-box-arrow-down", "导出 Markdown"),
+                    row_action("export_json", "bi bi-filetype-json", "导出结构化会话"),
+                )
+                if archived
+                else (
+                    row_action("rename", "bi bi-pencil", "重命名"),
+                    row_action("fork", "bi bi-git", "从末尾分叉"),
+                    row_action("export", "bi bi-box-arrow-down", "导出 Markdown"),
+                    row_action("export_json", "bi bi-filetype-json", "导出结构化会话"),
+                    row_action("archive", "bi bi-archive", "归档"),
+                )
+            ),
             class_="thread-row-actions",
         ),
-        ui.tags.span(badge_text, {"data-sid": item.sid}, class_="thread-badge"),
+        thread_state(runtime, item.sid),
         {"data-sid": item.sid},
-        class_=f"thread-row{active}",
+        class_=f"thread-row{active}" + (" is-archived" if archived else ""),
     )
 
 
@@ -163,9 +187,13 @@ def thread_rows(
     runtime: ChatRuntime,
     root_limit: int | None = None,
     placeholder: bool = True,
+    *,
+    archived: bool = False,
 ) -> list[Any]:
     rows = [
-        thread_row(item, active_sid, runtime) for item in items[:root_limit] if item.sid
+        thread_row(item, active_sid, runtime, archived=archived)
+        for item in items[:root_limit]
+        if item.sid
     ]
     if not rows and placeholder:
         rows.append(ui.div("还没有会话", class_="thread-row"))
@@ -324,6 +352,7 @@ def build_sidebar(
     collapsed: frozenset[str] = frozenset(),
     expanded: bool = False,
     loading: bool = False,
+    scope: str = "active",
     hits: list[dict] | None = None,
 ) -> Any:
     """只显示挂在项目下的会话：移除项目即从界面消失。"""
@@ -348,7 +377,7 @@ def build_sidebar(
         buckets.setdefault(str(Path(item.cwd).resolve()).casefold(), []).append(item)
 
     sections = []
-    for group_name, entries in project_groups(list(mounted.values())):
+    for group_name, entries in project_groups(list(mounted.values())) if scope != "archived" else []:
         rows = [
             project_section(
                 entry,
@@ -397,9 +426,15 @@ def build_sidebar(
     if archived_visible:
         sections.append(
             ui.div(
-                ui.div("已归档", class_="side-section-title"),
                 ui.div(
-                    *thread_rows(archived_visible, active_sid, runtime),
+                    ui.span(f"已归档（{len(archived_visible)}）", class_="side-section-title"),
+                    ui.span("悬停行可恢复", class_="side-section-hint"),
+                    class_="side-section-head",
+                ),
+                ui.div(
+                    *thread_rows(
+                        archived_visible, active_sid, runtime, placeholder=False, archived=True
+                    ),
                     class_="thread-list",
                 ),
                 class_="side-section",
@@ -478,7 +513,12 @@ def build_picker_panel(
     return ui.div(
         ui.div(
             ui.div(
-                ui.div(localized("选择项目目录", "Select project folder", "選擇專案資料夾"), class_="picker-title"),
+                ui.div(
+                    localized(
+                        "选择项目目录", "Select project folder", "選擇專案資料夾"
+                    ),
+                    class_="picker-title",
+                ),
                 ui.tags.button(
                     ui.tags.i(class_="bi bi-x-lg"),
                     type="button",
@@ -548,10 +588,16 @@ def build_picker_panel(
     )
 
 
-def build_search_panel(*, open: bool) -> Any:
+def build_search_panel(*, open: bool, scope: str = "active") -> Any:
     active = " active" if open else ""
     return ui.div(
-        ui.input_text("thread_search", None, placeholder="搜索会话"),
+        ui.input_text("thread_search", None, placeholder="搜索标题与正文"),
+        ui.input_select(
+            "search_scope",
+            None,
+            choices={"active": "进行中", "all": "含已归档", "archived": "仅已归档"},
+            selected=scope,
+        ),
         class_=f"search-panel{active}",
     )
 
@@ -789,6 +835,148 @@ def build_settings(
             provider_selected, providers.get(provider_selected, {})
         )
 
+    sections = [
+        ("runner", localized("运行器", "Runtime", "執行器")),
+        ("models", localized("模型", "Models", "模型")),
+        ("appearance", localized("外观", "Appearance", "外觀")),
+    ]
+    active_section = section if section in {name for name, _ in sections} else "runner"
+    rail = ui.div(
+        *[
+            ui.tags.button(
+                label,
+                type="button",
+                class_="settings-rail-item"
+                + (" is-active" if name == active_section else ""),
+                onclick=(
+                    "Shiny.setInputValue('settings_section', "
+                    f"'{name}', {{priority: 'event'}})"
+                ),
+            )
+            for name, label in sections
+        ],
+        class_="settings-rail",
+    )
+
+    if active_section == "runner":
+        pane = ui.div(
+            ui.div(localized("运行器", "Runtime", "執行器"), class_="settings-block-title"),
+            ui.div(
+                settings_row(
+                    "当前平台",
+                    ui.span(platform_text, class_="settings-mono"),
+                    description="决定「自动」时加载哪个可执行文件",
+                ),
+                settings_row(
+                    "运行器",
+                    ui.input_select(
+                        "settings_runner",
+                        None,
+                        choices=runner_options,
+                        selected=runner_selected,
+                    ),
+                ),
+                settings_row(
+                    "状态",
+                    runner_state,
+                    description=runner_hint or f"已加载 {binary_name}",
+                ),
+                class_="settings-card",
+            ),
+            ui.div(
+                action_button("save_defaults", "保存运行器", "nb-modal-btn nb-modal-btn-primary"),
+                class_="settings-actions",
+            ),
+            class_="settings-block",
+        )
+    elif active_section == "models":
+        # 模型区 = 服务商卡片 + 现有的「输入区可选模型」（内容保持不变）
+        pane = ui.div(
+            provider_card,
+            ui.div(
+                ui.div(
+                    localized("输入区可选模型", "Composer models", "輸入區可選模型"),
+                    class_="settings-block-title",
+                ),
+                ui.div(
+                    settings_row(
+                        "启用的模型",
+                        None,
+                        description="只影响输入区的模型选择器，不影响已保存的服务商",
+                        children=ui.input_selectize(
+                            "enabled_models",
+                            None,
+                            choices=model_options,
+                            selected=[key for key in model_options if key not in disabled],
+                            multiple=True,
+                        ),
+                    ),
+                    settings_row(
+                        "连通性检查",
+                        ui.input_selectize("test_model_key", None, choices=model_options),
+                        description="向所选服务商发一条极短的试用请求",
+                    ),
+                    class_="settings-card",
+                ),
+                ui.div(
+                    ui.tags.button(
+                        "发送试用请求",
+                        type="button",
+                        class_="nb-modal-btn",
+                        onclick="Shiny.setInputValue('test_model', Math.random(), {priority: 'event'})",
+                    ),
+                    action_button(
+                        "save_model_visibility", "保存可选模型", "nb-modal-btn nb-modal-btn-primary"
+                    ),
+                    class_="settings-actions",
+                ),
+                class_="settings-block",
+            ),
+        )
+    else:
+        pane = ui.div(
+            ui.div(localized("外观", "Appearance", "外觀"), class_="settings-block-title"),
+            ui.div(
+                settings_row(
+                    localized("界面语言", "Interface language", "介面語言"),
+                    ui.input_select(
+                        "workspace_language",
+                        None,
+                        choices={
+                            "zh-Hans": "简体中文",
+                            "zh-Hant": "繁體中文",
+                            "en": "English",
+                        },
+                        selected=appearance.get("language", "zh-Hans"),
+                    ),
+                ),
+                settings_row(
+                    "信息密度",
+                    ui.input_select(
+                        "workspace_density",
+                        None,
+                        choices={"normal": "标准", "compact": "紧凑"},
+                        selected=appearance.get("density"),
+                    ),
+                ),
+                settings_row(
+                    "对话字号",
+                    ui.input_select(
+                        "workspace_font",
+                        None,
+                        choices={"normal": "标准", "large": "加大"},
+                        selected=appearance.get("font"),
+                    ),
+                ),
+                class_="settings-card",
+            ),
+            ui.div(
+                action_button("save_appearance", "保存外观", "nb-modal-btn nb-modal-btn-primary"),
+                class_="settings-actions",
+            ),
+            class_="settings-block",
+        )
+
     return ui.div(
         ui.div(
             ui.div(
@@ -801,104 +989,7 @@ def build_settings(
                 ),
                 class_="settings-sheet-head",
             ),
-            ui.div(
-                ui.navset_pill_list(
-                    ui.nav_panel(
-                        localized("运行器", "Runtime", "執行器"),
-                        ui.div(
-                            settings_row(
-                                "当前平台",
-                                ui.span(platform_text, class_="settings-mono"),
-                                description="决定「自动」时加载哪个可执行文件",
-                            ),
-                            settings_row(
-                                "运行器",
-                                ui.input_select(
-                                    "settings_runner",
-                                    None,
-                                    choices=runner_options,
-                                    selected=runner_selected,
-                                ),
-                            ),
-                            settings_row(
-                                "状态",
-                                runner_state,
-                                description=runner_hint or f"已加载 {binary_name}",
-                            ),
-                            class_="settings-card",
-                        ),
-                        action_button(
-                            "save_defaults",
-                            "保存运行器",
-                            "nb-modal-btn nb-modal-btn-primary",
-                        ),
-                        value="runner",
-                    ),
-                    ui.nav_panel(
-                        localized("模型服务商", "Providers", "模型服務商"),
-                        provider_card,
-                        value="providers",
-                    ),
-                    ui.nav_panel(
-                        localized("模型", "Models", "模型"),
-                        ui.input_selectize(
-                            "enabled_models",
-                            "输入区可选模型",
-                            choices=model_options,
-                            selected=[
-                                key for key in model_options if key not in disabled
-                            ],
-                            multiple=True,
-                        ),
-                        action_button("save_model_visibility", "保存可选模型"),
-                        ui.hr(),
-                        ui.input_selectize(
-                            "test_model_key", "连通性检查", choices=model_options
-                        ),
-                        ui.input_action_button(
-                            "test_model", "发送试用请求", disabled=not model_options
-                        ),
-                        value="models",
-                    ),
-                    ui.nav_panel(
-                        localized("外观", "Appearance", "外觀"),
-                        settings_row(
-                            localized("界面语言", "Interface language", "介面語言"),
-                            ui.input_select("workspace_language", None,
-                                choices={"zh-Hans": "简体中文", "zh-Hant": "繁體中文", "en": "English"},
-                                selected=appearance.get("language", "zh-Hans")),
-                        ),
-                        settings_row(
-                            "信息密度",
-                            ui.input_select(
-                                "workspace_density",
-                                None,
-                                choices={"normal": "标准", "compact": "紧凑"},
-                                selected=appearance.get("density"),
-                            ),
-                        ),
-                        settings_row(
-                            "对话字号",
-                            ui.input_select(
-                                "workspace_font",
-                                None,
-                                choices={"normal": "标准", "large": "加大"},
-                                selected=appearance.get("font"),
-                            ),
-                        ),
-                        action_button(
-                            "save_appearance",
-                            "保存外观",
-                            "nb-modal-btn nb-modal-btn-primary",
-                        ),
-                        value="appearance",
-                    ),
-                    id="settings_section",
-                    selected=section,
-                    widths=(3, 9),
-                ),
-                class_="settings-sheet-body",
-            ),
+            ui.div(rail, ui.div(pane, class_="settings-pane"), class_="settings-sheet-body"),
             ui.div(
                 ui.tags.span(status, class_="settings-status"),
                 action_button("cancel_settings", "关闭"),
@@ -925,6 +1016,7 @@ def build_head_content(catalog: list[dict]) -> Any:
         ui.tags.style(read_asset("chat.css")),
         ui.tags.style(read_asset("app.css")),
         ui.tags.style(read_asset("settings.css")),
+        ui.tags.style(read_asset("workspace.css")),
         ui.tags.script(read_asset("marked.min.js")),
         ui.tags.script(
             json.dumps(
@@ -945,13 +1037,7 @@ def build_head_content(catalog: list[dict]) -> Any:
             id="model-catalog-data",
         ),
         ui.tags.script(src="chat_renderer.js"),
-        HTMLDependency(
-            "workbench-tools",
-            "1.0.0",
-            source={"subdir": str(ASSET_DIR)},
-            script={"src": "workspace.js", "defer": "defer"},
-            stylesheet={"href": "workspace.css"},
-        ),
+        ui.tags.script(read_asset("workspace.js")),
         ui.tags.script(src="app.js"),
     )
 
@@ -1036,7 +1122,11 @@ def build_app_ui(
         build_head_content(catalog),
         ui.div(
             ui.tags.aside(
-                ui.input_action_button("new_thread", localized("+ 新会话", "+ New session", "+ 新對話"), class_="side-action"),
+                ui.input_action_button(
+                    "new_thread",
+                    localized("+ 新会话", "+ New session", "+ 新對話"),
+                    class_="side-action",
+                ),
                 ui.tags.button(
                     ui.tags.i(class_="bi bi-search"),
                     localized("搜索", "Search", "搜尋"),
@@ -1057,14 +1147,25 @@ def build_app_ui(
                         class_="side-action side-action-icon side-action-settings",
                         onclick="Shiny.setInputValue('toggle_settings', Math.random(), {priority: 'event'})",
                     ),
-                    ui.tags.button(
-                        ui.tags.i(class_="bi bi-arrow-clockwise"),
-                        {"aria-label": "刷新会话"},
-                        id="refresh_threads",
-                        type="button",
-                        class_="side-refresh-btn",
-                        title="刷新会话",
-                        onclick="Shiny.setInputValue('refresh_threads', Math.random(), {priority: 'event'})",
+                    ui.div(
+                        ui.tags.button(
+                            ui.tags.i(class_="bi bi-folder2-open"),
+                            type="button",
+                            class_="side-refresh-btn",
+                            title="项目文件",
+                            aria_label="项目文件",
+                            onclick="Shiny.setInputValue('workspace_open', Math.random(), {priority: 'event'})",
+                        ),
+                        ui.tags.button(
+                            ui.tags.i(class_="bi bi-arrow-clockwise"),
+                            {"aria-label": "刷新会话"},
+                            id="refresh_threads",
+                            type="button",
+                            class_="side-refresh-btn",
+                            title="刷新会话",
+                            onclick="Shiny.setInputValue('refresh_threads', Math.random(), {priority: 'event'})",
+                        ),
+                        class_="side-footer-actions",
                     ),
                     class_="sidebar-footer",
                 ),
@@ -1076,19 +1177,15 @@ def build_app_ui(
                         ui.card_header(
                             ui.div(
                                 ui.output_ui("chat_title"),
-                                action_button(
-                                    "branch_open", localized("会话分支", "Branches", "對話分支"), "workspace-command"
-                                ),
-                                action_button(
-                                    "workspace_open", localized("项目文件", "Project files", "專案檔案"), "workspace-command"
-                                ),
                                 ui.tags.button(
-                                    localized("引用选中文字", "Quote selection", "引用選取文字"),
+                                    ui.tags.i(class_="bi bi-diagram-3"),
                                     type="button",
-                                    class_="workspace-command",
-                                    data_workspace_quote="1",
+                                    class_="chat-head-action",
+                                    title="会话分支：切换或从历史节点继续",
+                                    aria_label="会话分支",
+                                    onclick="Shiny.setInputValue('branch_open', Math.random(), {priority: 'event'})",
                                 ),
-                                class_="workspace-tools",
+                                class_="chat-head",
                             ),
                         ),
                         ui.card_body(
@@ -1134,7 +1231,8 @@ def build_app_ui(
             ui.output_ui("project_picker"),
             class_="app-shell",
         ),
-        height="100vh",
+        height="100dvh",
+        padding=0,
         title="Pi Rust",
         fillable_mobile=True,
     )
