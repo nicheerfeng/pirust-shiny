@@ -227,10 +227,49 @@ body {
 	padding-left: 12px;
 }
 
+/* 项目区始终占据剩余高度：加载前后都不改变布局，底部按钮不会上移 */
+#sidebar_threads,
+#sidebar_status {
+	flex: none;
+}
+
+#sidebar_threads {
+	flex: 1 1 auto;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+}
+
 .sidebar-scroll {
 	flex: 1 1 auto;
 	min-height: 0;
 	overflow: auto;
+}
+
+/* 首屏尚未拿到会话列表时的占位骨架：固定高度 + 呼吸动画 */
+#sidebar_threads:empty::before {
+	content: "";
+	display: block;
+	flex: none;
+	height: 118px;
+	margin: 10px 6px 0;
+	border-radius: 9px;
+	background:
+		linear-gradient(#eef1f5, #eef1f5) 0 0 / 100% 22px no-repeat,
+		linear-gradient(#eef1f5, #eef1f5) 0 30px / 100% 22px no-repeat,
+		linear-gradient(#eef1f5, #eef1f5) 0 60px / 100% 22px no-repeat,
+		linear-gradient(#eef1f5, #eef1f5) 0 90px / 70% 22px no-repeat;
+	animation: sidebar-skeleton-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes sidebar-skeleton-pulse {
+	0%,
+	100% {
+		opacity: 0.5;
+	}
+	50% {
+		opacity: 1;
+	}
 }
 
 .side-section {
@@ -1022,6 +1061,7 @@ body {
 
 .sidebar-footer {
 	flex: none;
+	margin-top: auto;
 	display: grid;
 	grid-template-columns: minmax(0, 1fr) auto;
 	gap: 4px;
