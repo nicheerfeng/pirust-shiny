@@ -596,20 +596,20 @@
 /* 面板：芯片与表单互斥，同一位置展开，行永远在 */
 .provider-panel {
 	display: grid;
-	grid-template-rows: 0fr;
+	grid-template-rows: minmax(0, 0fr);
 	transition: grid-template-rows 0.16s ease;
 }
 
 .provider-card.is-open .provider-chips-panel {
-	grid-template-rows: 1fr;
+	grid-template-rows: minmax(0, 1fr);
 }
 
 .provider-card.is-editing .provider-chips-panel {
-	grid-template-rows: 0fr;
+	grid-template-rows: minmax(0, 0fr);
 }
 
 .provider-card.is-editing .provider-form-panel {
-	grid-template-rows: 1fr;
+	grid-template-rows: minmax(0, 1fr);
 }
 
 .provider-body-inner {
