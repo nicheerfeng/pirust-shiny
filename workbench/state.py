@@ -27,6 +27,7 @@ from .agent import (
     provider_sid,
 )
 from .config import (
+    appearance,
     binary_problem,
     project_paths,
     projects,
@@ -112,6 +113,8 @@ class Workbench:
         self.picker_drives = reactive.value([])
         self.picker_error = reactive.value("")
         self.delete_pending = reactive.value("")
+        self.project_edit_path = reactive.value("")
+        self.queued: dict[str, list[tuple[str, list[dict], str]]] = {}
 
         self.control_values = {"model": defaults.model, "effort": defaults.thinking}
 
@@ -219,9 +222,18 @@ class Workbench:
                 "provider": i["provider"],
                 "id": i["id"],
             }
-            for i in public_catalog()
+            for i in public_catalog(enabled_only=True)
         ]
+        ui.update_select(
+            "model",
+            choices={entry["key"]: entry["name"] for entry in items},
+            session=self.session,
+        )
         await self.session.send_custom_message("nb_model_catalog", {"items": items})
+
+    @staticmethod
+    def draft_key(sid: str, cwd: str) -> str:
+        return sid if sid and not sid.startswith("draft:") else f"draft:{cwd}"
 
     async def push_compose_state(self) -> None:
         sid = self.read(self.active_sid)
@@ -237,10 +249,18 @@ class Workbench:
                 "draft": bool(sid and sid.startswith("draft:")),
             },
         )
+        await self.session.send_custom_message(
+            "workbench_draft",
+            {
+                "key": self.draft_key(sid, self.read(self.project_cwd)),
+                "queued": len(self.queued.get(sid, [])),
+            },
+        )
         await self.push_context_usage(sid)
 
     async def push_context_usage(self, sid: str) -> None:
         label = ""
+        detail = ""
         if sid and not sid.startswith("draft:"):
             try:
                 snapshot = await asyncio.to_thread(self.snapshot_for, sid)
@@ -251,11 +271,18 @@ class Workbench:
                     (snapshot.get("last") or {}).get("totalTokens")
                 )
                 context = _int(snapshot.get("context"))
+                last = _int((snapshot.get("last") or {}).get("totalTokens"))
+                cumulative = _int((snapshot.get("total") or {}).get("totalTokens"))
+                compacted = _int(snapshot.get("compactions"))
+                detail = f"本轮 {last:,} · 累计 {cumulative:,} · 上限 {context:,} · 压缩 {compacted} 次"
+                cost = snapshot.get("cost")
+                if isinstance(cost, (float, int)):
+                    detail += f" · 累计费用 ${cost:.4f}"
                 if context > 0 and used > 0:
                     ratio = used / context * 100
                     label = "<1%" if ratio < 1 else f"{min(100, round(ratio))}%"
         await self.session.send_custom_message(
-            "nb_chat_compose_extra", {"context": label}
+            "nb_compose_extra", {"context": label, "detail": detail}
         )
 
     # ── 会话切换 ──────────────────────────────────────────────────────────────
@@ -367,9 +394,18 @@ class Workbench:
 
     # ── 回合 ──────────────────────────────────────────────────────────────────
 
-    async def start_turn(self, sid: str, text: str, attachments: list[dict]) -> None:
+    async def start_turn(
+        self,
+        sid: str,
+        text: str,
+        attachments: list[dict],
+        *,
+        prompt: str | None = None,
+        activate: bool = True,
+    ) -> None:
         sid = await self.promote_draft(sid)
-        await self.activate(sid)
+        if activate:
+            await self.activate(sid)
         turn_id = uuid.uuid4().hex[:8]
         display_text = text
         if attachments:
@@ -395,14 +431,18 @@ class Workbench:
         self.runtime.mark_generating(sid)
         await self.push_compose_state()
         self.touch_sidebar()
-        task = asyncio.create_task(self.run_turn(sid, text, turn_id, attachments))
+        task = asyncio.create_task(
+            self.run_turn(
+                sid, prompt if prompt is not None else text, turn_id, attachments
+            )
+        )
         self.runtime.task_cache[sid] = task
 
     async def run_turn(
         self, sid: str, text: str, turn_id: str, attachments: list[dict]
     ) -> None:
-        service = self.service(sid)
         finalized = False
+        succeeded = False
 
         async def finish(done_sid: str) -> None:
             self.runtime.settle_process(done_sid, turn_id)
@@ -411,6 +451,7 @@ class Workbench:
             self.touch_sidebar()
 
         try:
+            service = self.service(sid)
             self.runtime.append_process_event(
                 sid, turn_id, "progress", "pi-rust 回合开始", "pi-rust"
             )
@@ -433,21 +474,36 @@ class Workbench:
                 if kind == "tool":
                     payload = item if isinstance(item, dict) else {}
                     name = str(payload.get("name") or "工具")
+                    call_id = str(payload.get("id") or name)
                     if str(payload.get("phase") or "") == "start":
-                        tool_started[name] = time.monotonic()
+                        tool_started[call_id] = time.monotonic()
                         self.runtime.append_process_event(
-                            current_sid, turn_id, "tool", str(payload.get("line") or ""),
-                            name, {"args": payload.get("args"), "status": "pending"},
+                            current_sid,
+                            turn_id,
+                            "tool",
+                            str(payload.get("line") or ""),
+                            name,
+                            {
+                                "args": payload.get("args"),
+                                "status": "pending",
+                                "id": call_id,
+                            },
                         )
                     else:
-                        started = tool_started.pop(name, None)
+                        started = tool_started.pop(call_id, None)
                         elapsed = time.monotonic() - started if started else None
                         self.runtime.attach_tool_result(
-                            current_sid, turn_id, name, str(payload.get("result") or ""),
-                            is_error=bool(payload.get("isError")), elapsed=elapsed,
+                            current_sid,
+                            turn_id,
+                            name,
+                            str(payload.get("result") or ""),
+                            is_error=bool(payload.get("isError")),
+                            elapsed=elapsed,
+                            call_id=call_id,
                         )
                     await self.push_renderer(
-                        "hydrate", sid=current_sid,
+                        "hydrate",
+                        sid=current_sid,
                         html_block=self.runtime.session_html(current_sid),
                     )
                     continue
@@ -456,7 +512,6 @@ class Workbench:
                     line = str(event.get("line") or "").strip()
                     event_kind = str(event.get("kind") or "progress")
                     if event_kind == "completed":
-                        await finish(current_sid)
                         continue
                     if line:
                         self.runtime.append_process_event(
@@ -487,21 +542,19 @@ class Workbench:
                             "finalize", sid=current_sid, html_block=final_html
                         )
                         finalized = True
-                        await finish(current_sid)
                     continue
 
             answer = "".join(answer_parts).strip()
             if answer and not finalized:
                 final_html = self.runtime.finalize_assistant(sid, answer, turn_id)
                 await self.push_renderer("finalize", sid=sid, html_block=final_html)
-            await finish(sid)
             await self.push_renderer(
                 "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
             )
             if not sid.startswith("draft:"):
                 self.refresh_threads()
-                self.touch_sidebar()
             self.list_status.set(f"已完成：{self.runtime.thread_title(sid)}")
+            succeeded = True
         except Exception as exc:  # 运行器抛出的种类很多，统一转成回合失败提示
             final_html = self.runtime.finalize_assistant(
                 sid, f"回合失败：{exc}", turn_id
@@ -513,7 +566,19 @@ class Workbench:
             current = asyncio.current_task()
             if current is not None and current.cancelling():
                 await self._settle_stop(sid, turn_id)
+            if not succeeded:
+                self.queued.pop(sid, None)
             await finish(sid)
+            pending = self.queued.get(sid)
+            if succeeded and pending:
+                text, attachments, prompt = pending.pop(0)
+                if not pending:
+                    self.queued.pop(sid, None)
+                await self.start_turn(
+                    sid, text, attachments, prompt=prompt, activate=False
+                )
+            elif self.runtime.task_cache.get(sid) is current:
+                self.runtime.task_cache.pop(sid, None)
 
     async def _settle_stop(self, sid: str, turn_id: str) -> None:
         self.runtime.settle_process(sid, turn_id)
@@ -533,9 +598,12 @@ class Workbench:
         hint = binary_problem()
         if hint:
             self.list_status.set(hint)
+        await self.session.send_custom_message("workspace_appearance", {**appearance()})
+        await self.push_compose_state()
         self.touch_sidebar()
 
     def close(self) -> None:
+        self.queued.clear()
         for task in list(self.runtime.task_cache.values()):
             if hasattr(task, "cancel") and not task.done():
                 task.cancel()

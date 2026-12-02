@@ -7,27 +7,99 @@ hydrate / append / token / finalize / remove / switch。
 
 import html
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from difflib import unified_diff
 from pathlib import Path
 from typing import Any
 
-from .agent import PROVIDER, RuntimePool
+from .agent import RuntimePool
 
-_HTML_DOC_RE = re.compile(r"(?is)<\s*(?:!doctype|html|head|body|style|script|iframe|svg|canvas|meta|link)\b")
-_HTML_BLOCK_RE = re.compile(r"(?is)^\s*<\s*[a-zA-Z][\w:-]*\b[\s\S]*</\s*[a-zA-Z][\w:-]*\s*>\s*$")
+_HTML_DOC_RE = re.compile(
+    r"(?is)<\s*(?:!doctype|html|head|body|style|script|iframe|svg|canvas|meta|link)\b"
+)
+_HTML_BLOCK_RE = re.compile(
+    r"(?is)^\s*<\s*[a-zA-Z][\w:-]*\b[\s\S]*</\s*[a-zA-Z][\w:-]*\s*>\s*$"
+)
 _HTML_FENCE_RE = re.compile(r"(?is)^\s*```(?:html)?\s*\n(?P<body>[\s\S]*?)\n```\s*$")
-_CODE_FENCE_RE = re.compile(r"(?is)```(?P<lang>[A-Za-z0-9_+-]*)\s*\n(?P<body>[\s\S]*?)\n```")
+_CODE_FENCE_RE = re.compile(
+    r"(?is)```(?P<lang>[A-Za-z0-9_+-]*)\s*\n(?P<body>[\s\S]*?)\n```"
+)
 _CODE_LANG_ALIASES = {
-    **dict.fromkeys(("text", "txt", "plain", "plaintext"), "Text"), **dict.fromkeys(("powershell", "ps1", "pwsh"), "PowerShell"),
-    **dict.fromkeys(("bash", "sh", "shell", "zsh"), "Shell"), **dict.fromkeys(("cmd", "bat", "batch"), "CMD"),
-    **dict.fromkeys(("js", "javascript"), "JavaScript"), **dict.fromkeys(("py", "python"), "Python"), **dict.fromkeys(("md", "markdown"), "Markdown"),
-    **dict(zip(("json", "jsonl", "yaml", "yml", "toml", "xml", "css", "sql", "csv", "tsv", "ini", "diff", "patch", "docker", "dockerfile"), ("JSON", "JSONL", "YAML", "YAML", "TOML", "XML", "CSS", "SQL", "CSV", "TSV", "INI", "Diff", "Patch", "Dockerfile", "Dockerfile"))),
-    **{"c": "C", "cpp": "C++", "c++": "C++", "go": "Go", "java": "Java", "jsx": "JSX", "make": "Makefile", "makefile": "Makefile", "r": "R", "rb": "Ruby", "rs": "Rust", "ruby": "Ruby", "rust": "Rust", "ts": "TypeScript", "tsx": "TSX"},
+    **dict.fromkeys(("text", "txt", "plain", "plaintext"), "Text"),
+    **dict.fromkeys(("powershell", "ps1", "pwsh"), "PowerShell"),
+    **dict.fromkeys(("bash", "sh", "shell", "zsh"), "Shell"),
+    **dict.fromkeys(("cmd", "bat", "batch"), "CMD"),
+    **dict.fromkeys(("js", "javascript"), "JavaScript"),
+    **dict.fromkeys(("py", "python"), "Python"),
+    **dict.fromkeys(("md", "markdown"), "Markdown"),
+    **dict(
+        zip(
+            (
+                "json",
+                "jsonl",
+                "yaml",
+                "yml",
+                "toml",
+                "xml",
+                "css",
+                "sql",
+                "csv",
+                "tsv",
+                "ini",
+                "diff",
+                "patch",
+                "docker",
+                "dockerfile",
+            ),
+            (
+                "JSON",
+                "JSONL",
+                "YAML",
+                "YAML",
+                "TOML",
+                "XML",
+                "CSS",
+                "SQL",
+                "CSV",
+                "TSV",
+                "INI",
+                "Diff",
+                "Patch",
+                "Dockerfile",
+                "Dockerfile",
+            ),
+            strict=True,
+        )
+    ),
+    "c": "C",
+    "cpp": "C++",
+    "c++": "C++",
+    "go": "Go",
+    "java": "Java",
+    "jsx": "JSX",
+    "make": "Makefile",
+    "makefile": "Makefile",
+    "r": "R",
+    "rb": "Ruby",
+    "rs": "Rust",
+    "ruby": "Ruby",
+    "rust": "Rust",
+    "ts": "TypeScript",
+    "tsx": "TSX",
 }
 _ANSI_RE = re.compile(chr(27) + r"\[[0-9;?]*[A-Za-z]")
-_WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "patch", "create_file", "str_replace"}
+_WRITE_TOOLS = {
+    "write",
+    "edit",
+    "multiedit",
+    "apply_patch",
+    "patch",
+    "create_file",
+    "str_replace",
+}
 _PATH_KEYS = ("path", "file_path", "filePath", "file", "target")
 _PROCESS_NOISE_LINES = {
     "item.command.outputDelta",
@@ -63,7 +135,13 @@ def _parse_timestamp_seconds(value: object) -> float | None:
         return None
 
 
-def text_entry(role: str, content: str, timestamp: str = "", turn_id: object | None = None, phase: str = "") -> dict[str, Any]:
+def text_entry(
+    role: str,
+    content: str,
+    timestamp: str = "",
+    turn_id: object | None = None,
+    phase: str = "",
+) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "kind": "chat",
         "role": str(role or "assistant"),
@@ -78,8 +156,9 @@ def text_entry(role: str, content: str, timestamp: str = "", turn_id: object | N
     return entry
 
 
-def process_step(kind: str, content: str, name: str = "",
-                 detail: dict[str, Any] | None = None) -> dict[str, Any]:
+def process_step(
+    kind: str, content: str, name: str = "", detail: dict[str, Any] | None = None
+) -> dict[str, Any]:
     # 功能：生成过程步骤，并过滤纯 SDK 事件名噪音。
     text = str(content or "").strip()
     if text in _PROCESS_NOISE_LINES:
@@ -95,7 +174,9 @@ def process_step(kind: str, content: str, name: str = "",
     return step
 
 
-def find_process_entry(entries: list[dict[str, Any]], turn_id: object) -> dict[str, Any] | None:
+def find_process_entry(
+    entries: list[dict[str, Any]], turn_id: object
+) -> dict[str, Any] | None:
     # 功能：查找当前连续过程段，遇到聊天消息即停止，避免跨 message 合并工具事件。
     key = str(turn_id)
     for entry in reversed(entries):
@@ -147,7 +228,17 @@ def normalize_messages(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
         role = str(item.get("role") or "")
         text = str(item.get("text") or item.get("content") or "")
         if role in {"user", "assistant"} and text.strip():
-            entries.append(text_entry(role, text, str(item.get("timestamp") or ""), item.get("turn_id"), str(item.get("phase") or "")))
+            entries.append(
+                text_entry(
+                    role,
+                    text,
+                    str(item.get("timestamp") or ""),
+                    item.get("turn_id"),
+                    str(item.get("phase") or ""),
+                )
+            )
+            if item.get("entry_id"):
+                entries[-1]["entry_id"] = str(item["entry_id"])
             continue
         if str(item.get("type") or "") == "process_step":
             step_ts = _parse_timestamp_seconds(item.get("timestamp"))
@@ -184,12 +275,12 @@ def _render_markdown_code_blocks(text: str) -> str:
         if not label:
             continue
         if match.start() > last:
-            parts.append(_escape_text(raw[last:match.start()]))
+            parts.append(_escape_text(raw[last : match.start()]))
         code = match.group("body") or ""
         parts.append(
             '<div class="nb-code-block">'
             f'<div class="nb-code-head"><span>{html.escape(label)}</span></div>'
-            f'<pre><code>{html.escape(code)}</code></pre>'
+            f"<pre><code>{html.escape(code)}</code></pre>"
             "</div>"
         )
         last = match.end()
@@ -234,7 +325,7 @@ def _build_html_preview(text: str) -> str:
             '<!DOCTYPE html><html lang="zh-CN"><head>'
             '<meta charset="UTF-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            '<style>'
+            "<style>"
             "html,body{margin:0;padding:0;background:#fff;color:#222833;font-family:Inter,Segoe UI,Arial,sans-serif;}"
             "body{padding:12px;box-sizing:border-box;}*,*::before,*::after{box-sizing:border-box;}"
             "a{color:#2563eb;}button,input,textarea,select{font:inherit;}"
@@ -275,7 +366,8 @@ def _num(value: object, default: float = 0.0) -> float:
 
 
 def _whole(value: object) -> int:
-    return int(_num(value))
+    number = _num(value)
+    return math.trunc(number) if math.isfinite(number) else 0
 
 
 def plain_text(value: object, limit: int = 6000) -> str:
@@ -295,7 +387,7 @@ def written_files(entries: list[dict[str, Any]]) -> list[str]:
             if str(step.get("name") or "").lower() not in _WRITE_TOOLS:
                 continue
             detail = step.get("detail")
-            if not isinstance(detail, dict):
+            if not isinstance(detail, dict) or detail.get("status") != "done":
                 continue
             args = detail.get("args")
             if not isinstance(args, dict):
@@ -321,25 +413,53 @@ def _render_tool_step(step: dict[str, Any]) -> str:
     args_text = ""
     if isinstance(args, dict):
         command = args.get("command") or args.get("cmd")
-        args_text = plain_text(command if isinstance(command, str) else
-                               json.dumps(args, ensure_ascii=False, indent=2), 4000)
+        args_text = plain_text(
+            command
+            if isinstance(command, str)
+            else json.dumps(args, ensure_ascii=False, indent=2),
+            4000,
+        )
     elif isinstance(args, str):
         args_text = plain_text(args, 4000)
     result = plain_text(detail.get("result") or "", 8000)
-    status_label = {"done": "完成", "error": "失败", "pending": "执行中"}.get(status, status)
+    status_label = {"done": "完成", "error": "失败", "pending": "执行中"}.get(
+        status, status
+    )
     meta = []
     if elapsed is not None:
         meta.append(f"{_num(elapsed):.1f}s")
-    meta_html = f'<span class="nb-tool-elapsed">{" · ".join(meta)}</span>' if meta else ""
+    meta_html = (
+        f'<span class="nb-tool-elapsed">{" · ".join(meta)}</span>' if meta else ""
+    )
     blocks = []
+    if isinstance(args, dict):
+        before, after = args.get("oldText"), args.get("newText")
+        if isinstance(before, str) and isinstance(after, str):
+            difference = "\n".join(
+                unified_diff(
+                    before[:16000].splitlines(),
+                    after[:16000].splitlines(),
+                    fromfile="修改前",
+                    tofile="修改后",
+                    lineterm="",
+                )
+            )
+            if difference:
+                blocks.append(
+                    f'<pre class="nb-tool-output">{html.escape(difference)}</pre>'
+                )
     if args_text:
         blocks.append(f'<pre class="nb-tool-args">{html.escape(args_text)}</pre>')
     if result:
         blocks.append(f'<pre class="nb-tool-output">{html.escape(result)}</pre>')
     body = (
-        '<details class="nb-tool-more"><summary>参数与输出</summary>'
-        f'{"".join(blocks)}</details>'
-    ) if blocks else ""
+        (
+            '<details class="nb-tool-more"><summary>参数与输出</summary>'
+            f"{''.join(blocks)}</details>"
+        )
+        if blocks
+        else ""
+    )
     return (
         f'<div class="nb-tool nb-tool-{html.escape(status)}">'
         '<div class="nb-tool-head">'
@@ -357,7 +477,7 @@ def _render_written_files(files: list[str]) -> str:
     if not files:
         return ""
     chips = "".join(
-        f'<button type="button" class="nb-written-chip" data-copy-text="{html.escape(path, quote=True)}"'
+        f'<button type="button" class="nb-written-chip" data-workspace-file="{html.escape(path, quote=True)}"'
         f' title="{html.escape(path, quote=True)}">{html.escape(Path(path).name or path)}</button>'
         for path in files
     )
@@ -371,19 +491,24 @@ def _render_process(entry: dict[str, Any]) -> str:
     declared = entry.get("steps")
     raw_steps: list[dict[str, Any]] = declared if isinstance(declared, list) else []
     steps = [
-        step for step in raw_steps
+        step
+        for step in raw_steps
         if str(step.get("content") or "").strip() not in _PROCESS_NOISE_LINES
     ]
     if not steps:
         return ""
     tool_count = sum(1 for step in steps if str(step.get("kind") or "") == "tool")
-    summary = f"已运行 {tool_count} 条命令" if tool_count else f"已处理 {len(steps)} 个事件"
+    summary = (
+        f"已运行 {tool_count} 条命令" if tool_count else f"已处理 {len(steps)} 个事件"
+    )
     settled = bool(entry.get("settled", True))
     started_at = entry.get("started_at")
-    ended_at = entry.get("settled_at") or entry.get("updated_at")
     state_cls = " is-live" if not settled else " is-settled"
-    time_attr = (f' data-started-at="{_num(started_at):.3f}"'
-                 if isinstance(started_at, (int, float)) else "")
+    time_attr = (
+        f' data-started-at="{_num(started_at):.3f}"'
+        if isinstance(started_at, (int, float))
+        else ""
+    )
     parts: list[str] = []
     for step in steps:
         step_kind = str(step.get("kind") or "progress")
@@ -422,13 +547,23 @@ def _render_chat(entry: dict[str, Any]) -> str:
     phase = str(entry.get("phase") or "")
     label = "User" if role == "user" else "Assistant"
     timestamp = _format_timestamp(entry.get("timestamp") or "")
-    timestamp_html = f'<span class="nb-msg-ts">{html.escape(timestamp)}</span>' if timestamp else ""
+    timestamp_html = (
+        f'<span class="nb-msg-ts">{html.escape(timestamp)}</span>' if timestamp else ""
+    )
     data_attrs = ""
+    if entry.get("entry_id"):
+        data_attrs += (
+            f' data-entry-id="{html.escape(str(entry["entry_id"]), quote=True)}"'
+        )
     if entry.get("turn_id") not in (None, ""):
         data_attrs += f' data-turn-id="{html.escape(str(entry.get("turn_id")))}"'
     content = str(entry.get("content") or "")
     preview_source = _html_preview_source(content) if role == "assistant" else ""
-    body_html = _build_html_preview(preview_source) if preview_source else _render_markdown_code_blocks(content)
+    body_html = (
+        _build_html_preview(preview_source)
+        if preview_source
+        else _render_markdown_code_blocks(content)
+    )
     copy_button = ""
     if role == "user" or phase == "final_answer":
         copy_button = (
@@ -458,7 +593,9 @@ def _turn_activity_meta(process_entries: list[dict[str, Any]]) -> tuple[bool, st
             started_at = value if started_at is None else min(started_at, value)
         end_value = entry.get("settled_at") or entry.get("updated_at")
         if isinstance(end_value, (int, float)):
-            ended_at = _num(end_value) if ended_at is None else max(ended_at, _num(end_value))
+            ended_at = (
+                _num(end_value) if ended_at is None else max(ended_at, _num(end_value))
+            )
     elapsed = ""
     if isinstance(started_at, (int, float)) and isinstance(ended_at, (int, float)):
         elapsed = _format_elapsed(_num(ended_at) - _num(started_at))
@@ -472,7 +609,13 @@ def _render_turn_timeline_entry(entry: dict[str, Any]) -> str:
     return _render_chat(entry)
 
 
-def _render_turn_card(turn_id: str, process_entries: list[dict[str, Any]], content_html: str, *, live: bool) -> str:
+def _render_turn_card(
+    turn_id: str,
+    process_entries: list[dict[str, Any]],
+    content_html: str,
+    *,
+    live: bool,
+) -> str:
     # 功能：渲染 turn 总折叠条，running 展开，settled 默认折叠。
     if not content_html:
         return ""
@@ -496,21 +639,32 @@ def _render_turn_card(turn_id: str, process_entries: list[dict[str, Any]], conte
 
 def _render_turn(turn_id: str, entries: list[dict[str, Any]]) -> str:
     # 功能：按事件态渲染 turn；running 展开事件流，final 后折叠中间事件并外显最终回答。
-    process_entries = [entry for entry in entries if str(entry.get("kind") or "chat") == "process"]
-    chat_entries = [entry for entry in entries if str(entry.get("kind") or "chat") != "process"]
-    final_entries = [
-        entry for entry in chat_entries
-        if str(entry.get("role") or "") == "assistant" and str(entry.get("phase") or "") == "final_answer"
+    process_entries = [
+        entry for entry in entries if str(entry.get("kind") or "chat") == "process"
     ]
-    user_entries = [entry for entry in chat_entries if str(entry.get("role") or "") == "user"]
+    chat_entries = [
+        entry for entry in entries if str(entry.get("kind") or "chat") != "process"
+    ]
+    final_entries = [
+        entry
+        for entry in chat_entries
+        if str(entry.get("role") or "") == "assistant"
+        and str(entry.get("phase") or "") == "final_answer"
+    ]
+    user_entries = [
+        entry for entry in chat_entries if str(entry.get("role") or "") == "user"
+    ]
     if final_entries:
         final_entry = final_entries[-1]
         body = "".join(_render_chat(entry) for entry in user_entries)
         hidden_entries = [
-            entry for entry in entries
+            entry
+            for entry in entries
             if entry is not final_entry and str(entry.get("role") or "") != "user"
         ]
-        hidden_html = "".join(_render_turn_timeline_entry(entry) for entry in hidden_entries)
+        hidden_html = "".join(
+            _render_turn_timeline_entry(entry) for entry in hidden_entries
+        )
         body += _render_turn_card(turn_id, process_entries, hidden_html, live=False)
         body += _render_chat(final_entry)
         body += _render_written_files(written_files(entries))
@@ -522,7 +676,9 @@ def _render_turn(turn_id: str, entries: list[dict[str, Any]]) -> str:
                 body_parts.append(_render_chat(entry))
                 continue
             event_parts.append(_render_turn_timeline_entry(entry))
-        body_parts.append(_render_turn_card(turn_id, process_entries, "".join(event_parts), live=True))
+        body_parts.append(
+            _render_turn_card(turn_id, process_entries, "".join(event_parts), live=True)
+        )
         body = "".join(body_parts)
     if not body:
         return ""
@@ -640,18 +796,26 @@ class ChatRuntime:
     def session_html(self, sid: str) -> str:
         return entries_to_html(self.message_cache.get(sid, []))
 
-    def append_user_message(self, sid: str, text: str, turn_id: object | None = None) -> str:
+    def append_user_message(
+        self, sid: str, text: str, turn_id: object | None = None
+    ) -> str:
         # 功能：追加用户消息并标记所属 turn。
         entry = text_entry("user", text, now_text(), turn_id)
         self.message_cache.setdefault(sid, []).append(entry)
         return entries_to_html([entry])
 
-    def append_assistant_token(self, sid: str, token: str, turn_id: object | None = None) -> None:
+    def append_assistant_token(
+        self, sid: str, token: str, turn_id: object | None = None
+    ) -> None:
         # 功能：追加流式助手 token，并保持同一 turn 的消息连续。
         if not token:
             return
         entries = self.message_cache.setdefault(sid, [])
-        if sid in self.streamed_sessions and entries and entries[-1].get("role") == "assistant":
+        if (
+            sid in self.streamed_sessions
+            and entries
+            and entries[-1].get("role") == "assistant"
+        ):
             entries[-1]["content"] = f"{entries[-1].get('content') or ''}{token}"
             if turn_id not in (None, ""):
                 entries[-1]["turn_id"] = str(turn_id)
@@ -659,28 +823,57 @@ class ChatRuntime:
         entries.append(text_entry("assistant", token, now_text(), turn_id, "message"))
         self.streamed_sessions.add(sid)
 
-    def finalize_assistant(self, sid: str, content: str, turn_id: object | None = None) -> str:
+    def finalize_assistant(
+        self, sid: str, content: str, turn_id: object | None = None
+    ) -> str:
         # 功能：写入最终助手消息，并标记为 final_answer。
         entries = self.message_cache.setdefault(sid, [])
-        if sid in self.streamed_sessions and entries and entries[-1].get("role") == "assistant":
+        if (
+            sid in self.streamed_sessions
+            and entries
+            and entries[-1].get("role") == "assistant"
+        ):
             entries[-1]["content"] = content
             entries[-1]["phase"] = "final_answer"
             if turn_id not in (None, ""):
                 entries[-1]["turn_id"] = str(turn_id)
         else:
-            entries.append(text_entry("assistant", content, now_text(), turn_id, "final_answer"))
+            entries.append(
+                text_entry("assistant", content, now_text(), turn_id, "final_answer")
+            )
         self.streamed_sessions.discard(sid)
         return entries_to_html([entries[-1]])
 
-    def append_process_event(self, sid: str, turn_id: object, kind: str, content: str,
-                             name: str = "", detail: dict[str, Any] | None = None) -> None:
+    def append_process_event(
+        self,
+        sid: str,
+        turn_id: object,
+        kind: str,
+        content: str,
+        name: str = "",
+        detail: dict[str, Any] | None = None,
+    ) -> None:
         entries = self.message_cache.setdefault(sid, [])
-        append_process_step(entries, turn_id, process_step(kind, content, name, detail),
-                            open=True, settled=False)
+        append_process_step(
+            entries,
+            turn_id,
+            process_step(kind, content, name, detail),
+            open=True,
+            settled=False,
+        )
 
-    def attach_tool_result(self, sid: str, turn_id: object, name: str, text: str,
-                           *, is_error: bool = False, elapsed: float | None = None) -> None:
-        """把工具的输出挂到本轮最近的同名工具步骤上。"""
+    def attach_tool_result(
+        self,
+        sid: str,
+        turn_id: object,
+        name: str,
+        text: str,
+        *,
+        is_error: bool = False,
+        elapsed: float | None = None,
+        call_id: str = "",
+    ) -> None:
+        """把工具结果挂到对应的未完成步骤。"""
         entries = self.message_cache.setdefault(sid, [])
         key = str(turn_id)
         for entry in reversed(entries):
@@ -692,14 +885,15 @@ class ChatRuntime:
                     continue
                 if name and step.get("name") and step.get("name") != name:
                     continue
-                if detail.get("result"):
+                if call_id and detail.get("id") != call_id:
+                    continue
+                if detail.get("status") != "pending":
                     continue
                 detail["result"] = str(text or "")[:8000]
                 detail["status"] = "error" if is_error else "done"
                 if elapsed is not None:
                     detail["elapsed"] = round(_num(elapsed), 2)
                 return
-            return
 
     def settle_process(self, sid: str, turn_id: object) -> None:
         # 功能：结束指定 turn 内所有过程段。
@@ -707,7 +901,10 @@ class ChatRuntime:
         key = str(turn_id)
         found = False
         for entry in reversed(entries):
-            if entry.get("kind") == "process" and str(entry.get("turn_id") or "") == key:
+            if (
+                entry.get("kind") == "process"
+                and str(entry.get("turn_id") or "") == key
+            ):
                 entry["settled"] = True
                 entry["open"] = False
                 entry["settled_at"] = now_epoch()

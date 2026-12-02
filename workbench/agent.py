@@ -21,21 +21,21 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
-    BINARY,
     binary_problem,
     catalog_options,
     public_catalog,
     recent,
     remember,
+    resolve_binary,
     resolve_model,
     resolve_thinking,
 )
 from .data import (
     Thread,
+    active_entries,
     checked_file,
     create,
     directory,
-    entries_of,
     file_for,
     file_for_safe,
     get,
@@ -205,6 +205,10 @@ class PirustService:
 
     # ── 生命周期 ──────────────────────────────────────────────────────────────
 
+    @property
+    def busy(self) -> bool:
+        return self._turn is not None
+
     def touch(self) -> None:
         self.last_used_at = time.monotonic()
 
@@ -244,7 +248,7 @@ class PirustService:
             directory_path,
             thread.id,
             path,
-            BINARY,
+            resolve_binary(),
             self._on_event,
             self._on_disconnect,
         )
@@ -344,11 +348,22 @@ class PirustService:
         if path is None:
             return []
         items: list[dict] = []
-        for entry in entries_of(path):
+        for entry in active_entries(path):
             message = entry.get("message")
             if isinstance(message, dict):
-                items.extend(message_items(message))
+                items.extend(
+                    {**item, "entry_id": entry.get("id")}
+                    for item in message_items(message)
+                )
         return items
+
+    async def commands(self) -> list[dict]:
+        if self.conn is None or self.conn.closed or self.conn.reader.done():
+            return []
+        result = await self.conn.request("get_commands", timeout=3)
+        return [
+            entry for entry in result.get("commands", []) if isinstance(entry, dict)
+        ]
 
     # ── 回合 ──────────────────────────────────────────────────────────────────
 
@@ -370,9 +385,8 @@ class PirustService:
         images = await asyncio.to_thread(load_images, image_paths or [])
         self._assistant_text = ""
         self._turn = asyncio.get_running_loop().create_future()
-        await conn.request("prompt", message=prompt, images=images)
-
         try:
+            await conn.request("prompt", message=prompt, images=images)
             while True:
                 if self._turn.done():
                     break
@@ -382,14 +396,7 @@ class PirustService:
                     continue
                 kind = event.get("type")
                 if kind == "__disconnected__":
-                    yield (
-                        "event",
-                        {
-                            "kind": "progress",
-                            "line": event.get("error", "运行器已断开"),
-                        },
-                    )
-                    break
+                    raise RuntimeError(str(event.get("error") or "运行器已断开"))
                 if kind == "message_update":
                     delta = event.get("assistantMessageEvent") or {}
                     if isinstance(delta, dict) and delta.get("type") == "text_delta":
@@ -411,20 +418,21 @@ class PirustService:
                                 if k in {"input", "output", "totalTokens"}
                                 and isinstance(v, (int, float))
                             }
-                elif kind == "tool_execution_start":
+                elif kind in {"tool_execution_start", "tool_execution_end"}:
+                    starting = kind == "tool_execution_start"
+                    name = str(event.get("toolName") or "工具")
                     yield (
-                        "event",
+                        "tool",
                         {
-                            "kind": "tool",
-                            "line": f"{event.get('toolName') or '工具'} 开始执行",
-                        },
-                    )
-                elif kind == "tool_execution_end":
-                    yield (
-                        "event",
-                        {
-                            "kind": "tool",
-                            "line": f"{event.get('toolName') or '工具'} 执行完成",
+                            "id": str(event.get("toolCallId") or name),
+                            "phase": "start" if starting else "end",
+                            "name": name,
+                            "line": f"{name} 开始执行"
+                            if starting
+                            else f"{name} 执行完成",
+                            "args": event.get("args") or event.get("arguments"),
+                            "result": "" if starting else _tool_output(event),
+                            "isError": bool(event.get("isError")),
                         },
                     )
                 elif kind in {"auto_compaction_start", "compaction_start"}:
@@ -433,11 +441,9 @@ class PirustService:
                     yield "event", {"kind": "progress", "line": "正在重试模型请求"}
                 elif kind == "run_limit":
                     yield "event", {"kind": "progress", "line": "已达到本轮运行限制"}
-                elif kind in {"agent_settled"}:
-                    if self._turn is not None and not self._turn.done():
-                        self._turn.set_result(event)
-                    break
-                elif kind == "prompt_result" and not event.get("agentInvoked"):
+                elif kind == "agent_settled" or (
+                    kind == "prompt_result" and event.get("agentInvoked", True) == False  # noqa: E712
+                ):
                     if self._turn is not None and not self._turn.done():
                         self._turn.set_result(event)
                     break
@@ -501,9 +507,7 @@ class PirustService:
 
     async def archive_thread(self, thread_id: str) -> str:
         native = native_thread_id(thread_id)
-        if self.conn is not None:
-            await self.conn.close()
-            self.conn = None
+        await self.disconnect()
         update(native, archived=1)
         return provider_sid(PROVIDER, native)
 
@@ -519,6 +523,11 @@ class PirustService:
             return None
         usage["context"] = context_window(thread.model)
         return usage
+
+    async def disconnect(self) -> None:
+        connection, self.conn = self.conn, None
+        if connection is not None:
+            await connection.close()
 
     def close(self) -> None:
         conn = self.conn
@@ -566,9 +575,12 @@ class RuntimePool:
         settings = self._settings_for(sid)
         if service is None:
             while len(self.items) >= self._limit:
-                oldest = min(
-                    self.items.items(), key=lambda pair: pair[1].idle_seconds()
-                )
+                idle = [
+                    (key, value) for key, value in self.items.items() if not value.busy
+                ]
+                if not idle:
+                    raise RuntimeError("运行器已满，请等当前会话完成")
+                oldest = max(idle, key=lambda pair: pair[1].idle_seconds())
                 self.drop(oldest[0])
             service = PirustService(settings)
             self.items[sid] = service
@@ -601,7 +613,7 @@ class RuntimePool:
 
     def _evict(self) -> None:
         for sid, service in list(self.items.items()):
-            if service.idle_seconds() >= self._idle:
+            if not service.busy and service.idle_seconds() >= self._idle:
                 self.drop(sid)
 
 

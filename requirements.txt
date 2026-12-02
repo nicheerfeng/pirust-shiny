@@ -1,1 +1,2 @@
 shiny>=1.9,<2
+markdown-it-py>=3,<5

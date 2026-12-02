@@ -15,9 +15,11 @@ from shiny import App, Inputs, Outputs, Session
 
 from workbench import config, data, handlers, settings
 from workbench.agent import PirustService
+from workbench.config import public_catalog
 from workbench.kernel import ASSET_DIR, WORKSPACE, prepare
 from workbench.state import Defaults, Workbench
 from workbench.ui import build_app_ui
+from workbench.workspace import register as register_workspace
 
 
 @dataclass
@@ -66,13 +68,14 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
     )
     handlers.register(wb)
     settings.register_settings(wb)
+    register_workspace(wb)
     session.on_ended(wb.close)
     session.on_flushed(wb.boot)
 
 
 app = App(
     build_app_ui(
-        catalog=config.public_catalog(),
+        catalog=public_catalog(enabled_only=True),
         model_choices=MODEL_CHOICES,
         default_model=PI_DEFAULT_MODEL,
         default_effort=PI_DEFAULT_EFFORT,

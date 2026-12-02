@@ -454,11 +454,13 @@ def describe_host() -> str:
 # ── 目录浏览（项目选择器） ────────────────────────────────────────────────────
 # 与 pi-web 一致：进程序内列目录，前端只负责呈现，不依赖系统对话框。
 
+
 def browse_start(directory: str | None = None) -> str:
     """选择器的起点：给定目录 → 用户主目录。"""
-    if directory and Path(directory).expanduser().is_dir():
-        return str(Path(directory).expanduser().resolve())
-    return str(Path.home())
+    path = Path(directory).expanduser() if directory else Path.home()
+    if not path.is_dir():
+        raise ValueError("目录不存在或不可读取")
+    return str(path.resolve(strict=True))
 
 
 def parent_of(directory: str) -> str | None:
@@ -547,10 +549,17 @@ def _windows_recycle(path: Path) -> None:
     fo_delete = 3
     flags = 0x0040 | 0x0010 | 0x0004  # 允许撤销 | 不确认 | 静默
     operation = SHFILEOPSTRUCTW(
-        None, fo_delete, str(path) + "\0", None, flags, False, None, None,
+        None,
+        fo_delete,
+        str(path) + "\0",
+        None,
+        flags,
+        False,
+        None,
+        None,
     )
     code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
-    if code != 0:
+    if code != 0 or operation.fAnyOperationsAborted:
         raise OSError(f"移入回收站失败（代码 {code}）")
 
 
@@ -570,5 +579,6 @@ def _posix_trash(path: Path) -> None:
         destination = files / f"{path.name}.{counter}"
         counter += 1
     (info / f"{destination.name}.trashinfo").write_text(
-        f"[Trash Info]\nPath={path}\nDeletionDate={stamp}\n", encoding="utf-8")
+        f"[Trash Info]\nPath={path}\nDeletionDate={stamp}\n", encoding="utf-8"
+    )
     shutil.move(str(path), str(destination))

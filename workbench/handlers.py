@@ -14,7 +14,7 @@ from shiny import reactive, render, ui
 from .agent import native_thread_id, provider_sid
 from .config import remember
 from .data import delete_thread
-from .data import export_markdown
+from .data import export_json, export_markdown
 from .data import fork as fork_thread_data
 from .data import get as get_thread
 from .data import search_messages
@@ -28,6 +28,7 @@ from .ui import (
     build_search_panel,
     build_sidebar,
 )
+from .workspace import expand_references
 
 
 def register(wb: Workbench) -> None:
@@ -105,20 +106,25 @@ def register(wb: Workbench) -> None:
                 wb.list_status.set(f"归档失败：{exc}")
             wb.touch_sidebar()
         elif action == "fork":
-            await fork(wb)
-        elif action == "export":
-            await export(wb, sid)
+            await fork(wb, sid)
+        elif action in {"export", "export_json"}:
+            await export(wb, sid, as_json=action == "export_json")
         elif action == "delete":
             wb.delete_pending.set(sid)
             ui.modal_show(
                 ui.modal(
                     ui.p(f"删除会话「{wb.runtime.thread_title(sid, '该会话')}」？"),
-                    ui.p("会话目录会移入回收站，可还原；索引条目会被移除。",
-                         class_="settings-block-desc"),
-                    title="删除会话", easy_close=True,
+                    ui.p(
+                        "会话目录会移入回收站，可还原；索引条目会被移除。",
+                        class_="settings-block-desc",
+                    ),
+                    title="删除会话",
+                    easy_close=True,
                     footer=ui.div(
                         ui.modal_button("取消"),
-                        ui.input_action_button("thread_delete_yes", "删除", class_="btn-danger"),
+                        ui.input_action_button(
+                            "thread_delete_yes", "删除", class_="btn-danger"
+                        ),
                     ),
                 ),
                 session=session,
@@ -132,10 +138,12 @@ def register(wb: Workbench) -> None:
         if not sid:
             return
         try:
+            if wb.runtime.is_generating(sid):
+                raise ValueError("请先停止该会话的运行")
             row = get_thread(native_thread_id(sid))
             service = wb.pool.get(sid)
             if service is not None:
-                await wb.call(service, "close")
+                await service.disconnect()
                 wb.pool.drop(sid)
             await asyncio.to_thread(delete_thread, row)
         except (ValueError, OSError, RuntimeError) as exc:
@@ -152,21 +160,26 @@ def register(wb: Workbench) -> None:
         wb.list_status.set("已删除，目录在回收站")
         wb.touch_sidebar()
 
-    async def export(target: Workbench, sid: str) -> None:
-        """导出当前分支为 Markdown，由前端触发下载。"""
+    async def export(target: Workbench, sid: str, *, as_json: bool = False) -> None:
         try:
             row = get_thread(native_thread_id(sid))
-            content = await asyncio.to_thread(export_markdown, row)
+            content = await asyncio.to_thread(
+                export_json if as_json else export_markdown, row
+            )
         except (ValueError, OSError) as exc:
             target.list_status.set(f"导出失败：{exc}")
             return
-        name = "".join(
-            c for c in row.title if c not in "/\\:*?\"<>|").strip() or row.id[:8]
+        name = (
+            "".join(c for c in row.title if c not in '/\\:*?"<>|').strip() or row.id[:8]
+        )
+        suffix = "json" if as_json else "md"
+        filename = f"{name}.{suffix}"
+        mime = "application/json" if as_json else "text/markdown"
         await session.send_custom_message(
             "nb_download",
-            {"name": f"{name}.md", "mime": "text/markdown;charset=utf-8", "content": content},
+            {"name": filename, "mime": mime + ";charset=utf-8", "content": content},
         )
-        target.list_status.set(f"已导出：{name}.md")
+        target.list_status.set(f"已导出：{filename}")
 
     @reactive.effect
     @reactive.event(input.thread_rename)
@@ -202,8 +215,8 @@ def register(wb: Workbench) -> None:
             wb.list_status.set(f"重命名失败：{exc}")
         wb.touch_sidebar()
 
-    async def fork(target: Workbench) -> None:
-        sid = target.read(target.active_sid)
+    async def fork(target: Workbench, sid: str = "") -> None:
+        sid = sid or target.read(target.active_sid)
         if not sid or sid.startswith("draft:"):
             target.list_status.set("请先打开一个有历史的会话")
             return
@@ -264,24 +277,40 @@ def register(wb: Workbench) -> None:
     # ── 发送与停止 ────────────────────────────────────────────────────────────
 
     @reactive.effect
-    @reactive.event(input.chat_draft)
+    @reactive.event(input.chat_submit)
     async def submit_chat_draft() -> None:
-        text = str(input.chat_draft() or "").strip()
+        payload = input.chat_submit()
+        if not isinstance(payload, dict):
+            return
+        text = str(payload.get("text") or "").strip()
         uploads = input.chat_attachments() or []
         if not text and not uploads:
             return
         sid = wb.read(wb.active_sid)
         if not sid:
             sid = await wb.create_thread()
-        if wb.runtime.is_generating(sid):
-            wb.list_status.set("当前任务仍在返回中")
+        queue = wb.runtime.is_generating(sid)
+        if queue and len(wb.queued.get(sid, [])) >= 5:
+            wb.list_status.set("最多排队五条消息")
             return
-        attachments = await asyncio.to_thread(
-            store_uploads,
-            sid if sid.startswith("draft:") else native_thread_id(sid),
-            uploads,
+        try:
+            prompt = await asyncio.to_thread(expand_references, text)
+            attachments = await asyncio.to_thread(
+                store_uploads,
+                sid if sid.startswith("draft:") else native_thread_id(sid),
+                uploads,
+            )
+            if queue and wb.runtime.is_generating(sid):
+                wb.queued.setdefault(sid, []).append((text, attachments, prompt))
+                await wb.push_compose_state()
+            else:
+                await wb.start_turn(sid, text, attachments, prompt=prompt)
+        except (ValueError, OSError, RuntimeError) as error:
+            wb.list_status.set(f"发送失败：{error}")
+            return
+        await session.send_custom_message(
+            "workbench_submitted", {"sequence": payload.get("sequence")}
         )
-        await wb.start_turn(sid, text, attachments)
         await session.send_custom_message(
             "nb_clear_attachments", {"input_id": "chat_attachments"}
         )
@@ -292,6 +321,7 @@ def register(wb: Workbench) -> None:
         sid = wb.read(wb.active_sid)
         if not sid:
             return
+        wb.queued.pop(sid, None)
         service = wb.pool.get(sid)
         if service is not None:
             with contextlib.suppress(ValueError, OSError, RuntimeError):
@@ -311,13 +341,30 @@ def register(wb: Workbench) -> None:
             found = search_messages(keyword, limit=24)
         except (ValueError, OSError):
             found = []
-        mapped = [{**hit, "sid": provider_sid("pi-rust", str(hit.get("id") or ""))} for hit in found]
+        mapped = [
+            {**hit, "sid": provider_sid("pi-rust", str(hit.get("id") or ""))}
+            for hit in found
+        ]
         if len(cache) > 8:
             cache.pop(next(iter(cache)))
         cache[keyword] = mapped
         return mapped
 
     # ── 输出 ──────────────────────────────────────────────────────────────────
+
+    @reactive.effect
+    @reactive.event(input.search_jump)
+    async def jump_to_match() -> None:
+        hit = input.search_jump()
+        if not isinstance(hit, dict) or not hit.get("sid"):
+            return
+        sid = str(hit["sid"])
+        if not wb.runtime.is_generating(sid):
+            wb.runtime.loaded_sessions.discard(sid)
+        await wb.activate(sid)
+        await session.send_custom_message(
+            "workbench_jump", {"entry": str(hit.get("entry") or "")}
+        )
 
     @output
     @render.ui

@@ -12,11 +12,13 @@ import os
 import sqlite3
 import stat
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO
 from uuid import UUID, uuid4
 
 from .kernel import (
@@ -347,13 +349,23 @@ def usage_of(path: Path) -> dict[str, Any] | None:
     last: dict[str, Any] | None = None
     used = 0
     inp = out = cache_read = cache_write = 0
-    for entry in entries_of(path):
+    compactions = 0
+    cost = 0.0
+    has_cost = False
+    for entry in active_entries(path):
+        if entry.get("type") == "compaction":
+            compactions += 1
+            continue
         message = entry.get("message")
         if not isinstance(message, dict) or message.get("role") != "assistant":
             continue
         usage = message.get("usage")
         if not isinstance(usage, dict):
             continue
+        amounts = usage.get("cost")
+        if isinstance(amounts, dict) and isinstance(amounts.get("total"), (float, int)):
+            cost += amounts["total"]
+            has_cost = True
         inp += _int(usage.get("input"))
         out += _int(usage.get("output"))
         cache_read += _int(usage.get("cacheRead"))
@@ -372,6 +384,8 @@ def usage_of(path: Path) -> dict[str, Any] | None:
         return None
     return {
         "used": used,
+        "compactions": compactions,
+        "cost": cost if has_cost else None,
         "last": last,
         "total": {
             "input": inp,
@@ -383,9 +397,10 @@ def usage_of(path: Path) -> dict[str, Any] | None:
     }
 
 
-def active_chain(handle: BinaryIO, *, strict: bool = False) -> Iterator[ChainEntry]:
+def branch_index(
+    handle: BinaryIO, *, strict: bool = False
+) -> dict[str, tuple[str | None, int, bool]]:
     records: dict[str, tuple[str | None, int, bool]] = {}
-    leaf = None
     while True:
         offset = handle.tell()
         line = handle.readline(MAX_FRAME + 1)
@@ -422,9 +437,16 @@ def active_chain(handle: BinaryIO, *, strict: bool = False) -> Iterator[ChainEnt
             offset,
             entry.get("type") in {"message", "compaction"},
         )
-        leaf = identity
         if len(records) > 200000:
             raise ValueError("会话记录数量超过历史读取上限")
+    return records
+
+
+def active_chain(
+    handle: BinaryIO, *, strict: bool = False, entry_id: str | None = None
+) -> Iterator[ChainEntry]:
+    records = branch_index(handle, strict=strict)
+    leaf = entry_id or next(reversed(records), None)
     visited = set()
     while leaf in records and leaf not in visited:
         visited.add(leaf)
@@ -486,7 +508,38 @@ def find_appended_prompt(path: Path, start: int, prompt: str) -> str | None:
     return matches[0] if matches else None
 
 
-def fork(thread: Thread, entry_id: str | None = None) -> tuple[Thread, str | None]:
+def branch_nodes(thread: Thread) -> list[dict]:
+    path = file_for(thread)
+    if path is None:
+        return []
+    with path.open("rb") as stream:
+        records = branch_index(stream)
+        parents = {parent for parent, _, _ in records.values() if parent}
+        nodes = []
+        for key in list(records)[-160:]:
+            parent, offset, visible = records[key]
+            leaf = key not in parents
+            if not visible and not leaf:
+                continue
+            stream.seek(offset)
+            entry = _json_object(stream.readline(MAX_FRAME + 1)) or {}
+            message = entry.get("message") or {}
+            text, _, _ = message_blocks(message)
+            nodes.append(
+                {
+                    "id": key,
+                    "parent": parent,
+                    "leaf": leaf,
+                    "role": message.get("role"),
+                    "text": " ".join(text.split())[:100] or str(entry.get("type", "")),
+                }
+            )
+        return nodes
+
+
+def fork(
+    thread: Thread, entry_id: str | None = None, *, through: bool = False
+) -> tuple[Thread, str | None]:
     source = file_for(thread)
     if source is None:
         raise ValueError("会话尚无原生存档，请在首轮完成后分叉")
@@ -496,12 +549,14 @@ def fork(thread: Thread, entry_id: str | None = None) -> tuple[Thread, str | Non
         header = _json_object(original.readline(65536))
         if header is None:
             raise ValueError("原生存档缺少会话头")
-        chain = list(active_chain(original, strict=True))
+        chain = list(
+            active_chain(original, strict=True, entry_id=entry_id if through else None)
+        )
         chain.reverse()
         if not chain:
             raise ValueError("会话尚无可分叉的历史")
         draft = None
-        if entry_id is not None:
+        if entry_id is not None and not through:
             chain, draft = before_prompt(original, chain, entry_id)
         return publish_fork(thread, source, original, header, chain), draft
 
@@ -666,6 +721,7 @@ def store_uploads(thread_key: str, uploads: list[dict]) -> list[dict]:
 
 # ── 导出、删除与正文检索 ──────────────────────────────────────────────────────
 
+
 def delete_thread(thread: Thread) -> None:
     """删除一个会话：目录进回收站，索引行移除。"""
     folder = directory(thread)
@@ -674,6 +730,57 @@ def delete_thread(thread: Thread) -> None:
     with database() as connection:
         # nosemgrep: python-sql-injection
         connection.execute("DELETE FROM threads WHERE id = ?", (thread.id,))
+
+
+def active_entries(path: Path) -> Iterator[dict]:
+    with path.open("rb") as stream:
+        offsets = [offset for _, offset, visible in active_chain(stream) if visible]
+        for offset in reversed(offsets):
+            stream.seek(offset)
+            entry = _json_object(stream.readline(MAX_FRAME + 1))
+            if entry is not None:
+                yield entry
+
+
+def reference_text(thread: Thread) -> str:
+    path = file_for(thread)
+    if path is None:
+        return ""
+    recent: list[str] = []
+    with path.open("rb") as stream:
+        offsets = [
+            offset for _, offset, visible in islice(active_chain(stream), 40) if visible
+        ]
+        for offset in offsets:
+            stream.seek(offset)
+            entry = _json_object(stream.readline(MAX_FRAME + 1)) or {}
+            message = entry.get("message") or {}
+            if message.get("role") in {"user", "assistant"}:
+                text, _, _ = message_blocks(message)
+                if text.strip():
+                    recent.append(f"{message['role']}: {text[:1600]}")
+    return "\n\n".join(reversed(recent))[-8000:]
+
+
+def export_json(thread: Thread) -> str:
+    path = file_for(thread)
+    messages = []
+    if path is not None:
+        for entry in active_entries(path):
+            message = entry.get("message")
+            if isinstance(message, dict):
+                messages.extend(
+                    {**item, "entry_id": entry.get("id")}
+                    for item in message_items(message)
+                )
+    return (
+        json.dumps(
+            {"session": thread.public(), "messages": messages},
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
+    )
 
 
 def export_markdown(thread: Thread) -> str:
@@ -690,7 +797,7 @@ def export_markdown(thread: Thread) -> str:
     ]
     path = file_for_safe(thread)
     if path is not None:
-        for entry in entries_of(path):
+        for entry in active_entries(path):
             message = entry.get("message")
             if not isinstance(message, dict):
                 continue
@@ -730,7 +837,7 @@ def search_messages(
         except OSError:
             continue
         found = 0
-        for entry in entries_of(path):
+        for entry in active_entries(path):
             message = entry.get("message")
             if not isinstance(message, dict):
                 continue
@@ -741,13 +848,17 @@ def search_messages(
             position = text.lower().find(needle)
             if position < 0:
                 continue
-            snippet = " ".join(text[max(0, position - 40): position + 80].split())
-            hits.append({
-                "id": thread.id,
-                "title": thread.title,
-                "role": role,
-                "snippet": snippet,
-            })
+            snippet = " ".join(text[max(0, position - 40) : position + 80].split())
+            hits.append(
+                {
+                    "id": thread.id,
+                    "entry": str(entry.get("id") or ""),
+                    "cwd": thread.cwd,
+                    "title": thread.title,
+                    "role": role,
+                    "snippet": snippet,
+                }
+            )
             found += 1
             if found >= per_thread or len(hits) >= limit:
                 break

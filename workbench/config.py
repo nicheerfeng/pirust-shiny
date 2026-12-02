@@ -6,11 +6,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 from copy import deepcopy
 from pathlib import Path
+from time import monotonic
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .kernel import (
     BIN_ROOT,
@@ -252,6 +256,53 @@ def providers() -> dict:
     return result
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def check_model(model_key: str) -> str:
+    provider, separator, model = model_key.partition("/")
+    config = providers().get(provider, {})
+    if not separator or not any(item.get("id") == model for item in config.get("models", [])):
+        raise ValueError("请选择一个已配置的模型")
+    address = str(config.get("baseUrl") or "").rstrip("/")
+    parsed = urlsplit(address)
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("服务地址无效")
+    key = str(config.get("apiKey") or "")
+    headers = {"Content-Type": "application/json"}
+    prompt = "Reply with OK."
+    protocol = config.get("api")
+    messages = [{"role": "user", "content": prompt}]
+    if protocol == "anthropic-messages":
+        suffix = "/messages"
+        headers["anthropic-version"] = "2023-06-01"
+        if key:
+            headers["x-api-key"] = key
+        payload = {"model": model, "max_tokens": 32, "messages": messages}
+    elif protocol == "openai-responses":
+        suffix = "/responses"
+        payload = {"model": model, "max_output_tokens": 32, "input": prompt}
+    elif protocol == "openai-completions":
+        suffix = "/chat/completions"
+        payload = {"model": model, "max_tokens": 32, "messages": messages}
+    else:
+        raise ValueError("该服务商的协议不支持连通性检查")
+    if key and protocol != "anthropic-messages":
+        headers["Authorization"] = f"Bearer {key}"
+    request = Request(address + suffix, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    start = monotonic()
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=12) as response:
+            status = response.status
+    except HTTPError as error:
+        raise ValueError(f"服务返回状态 {error.code}") from None
+    except (URLError, OSError):
+        raise ValueError("无法连接服务或请求超时") from None
+    return f"{model} 返回状态 {status}，耗时 {monotonic() - start:.1f} 秒"
+
+
 def _as_int(value: object) -> int:
     try:
         return int(str(value))
@@ -259,7 +310,29 @@ def _as_int(value: object) -> int:
         return 0
 
 
-def public_catalog() -> list[dict]:
+def disabled_models() -> frozenset[str]:
+    raw = read_object(DEFAULTS).get("disabled_models")
+    return (
+        frozenset(item for item in raw if isinstance(item, str))
+        if isinstance(raw, list)
+        else frozenset()
+    )
+
+
+def save_enabled_models(enabled: list[str]) -> None:
+    choices = {f"{entry['provider']}/{entry['id']}" for entry in public_catalog()}
+    selected = set(enabled)
+    if not selected <= choices:
+        raise ValueError("模型清单已变化，请重新打开设置")
+    if choices and not selected:
+        raise ValueError("请至少启用一个模型")
+    settings = read_object(DEFAULTS)
+    settings["disabled_models"] = sorted(choices - selected)
+    save_object(DEFAULTS, settings)
+
+
+def public_catalog(*, enabled_only: bool = False) -> list[dict]:
+    disabled = disabled_models() if enabled_only else frozenset()
     return [
         {
             "provider": provider,
@@ -271,6 +344,7 @@ def public_catalog() -> list[dict]:
         }
         for provider, config in providers().items()
         for model in config.get("models", [])
+        if f"{provider}/{model['id']}" not in disabled
     ]
 
 
@@ -394,7 +468,7 @@ def remember(model: str, thinking: str) -> None:
 
 def first_model() -> str:
     """配置里的第一个模型，用作兜底。"""
-    for item in public_catalog():
+    for item in public_catalog(enabled_only=True):
         return f"{item['provider']}/{item['id']}"
     return ""
 
@@ -405,7 +479,7 @@ def resolve_model(candidate: str) -> str:
     if candidate and candidate in available:
         return candidate
     latest = recent()["model"]
-    if latest and latest in available:
+    if latest and latest in available and latest not in disabled_models():
         return latest
     return first_model()
 
@@ -480,6 +554,100 @@ def remove_project(raw_path: str) -> None:
     if len(remaining) == len(items):
         raise ValueError("项目不存在")
     _save_projects(remaining)
+
+
+def edit_project(raw_path: str, *, name: str | None = None, move: str = "") -> None:
+    items = projects()
+    key = Path(raw_path).resolve()
+    index = next(
+        (i for i, item in enumerate(items) if Path(item["path"]).resolve() == key), None
+    )
+    if index is None:
+        raise ValueError("项目不存在")
+    item = items[index]
+    if name is not None:
+        label = " ".join(name.split())[:80]
+        if not label:
+            raise ValueError("请输入项目名称")
+        item["name"] = label
+    if move == "pin":
+        items.insert(0, items.pop(index))
+    elif move == "up" and index > 0:
+        items[index - 1], items[index] = items[index], items[index - 1]
+    _save_projects(items)
+
+
+def reorder_project(source: str, before: str) -> None:
+    items = projects()
+    paths = [item["path"] for item in items]
+    if source not in paths or before not in paths:
+        raise ValueError("项目列表已变化")
+    if source == before:
+        return
+    project = items.pop(paths.index(source))
+    destination = next(i for i, item in enumerate(items) if item["path"] == before)
+    items.insert(destination, project)
+    _save_projects(items)
+
+
+def _git_directory(path: Path) -> Path | None:
+    marker = path / ".git"
+    if marker.is_dir():
+        return marker.resolve()
+    if not marker.is_file():
+        return None
+    with marker.open(encoding="utf-8", errors="replace") as stream:
+        locator = stream.readline(4096).strip()
+    if not locator.startswith("gitdir: "):
+        return None
+    git_directory = (path / locator.removeprefix("gitdir: ")).resolve()
+    common = git_directory / "commondir"
+    if common.is_file():
+        with common.open(encoding="utf-8", errors="replace") as stream:
+            return (git_directory / stream.readline(4096).strip()).resolve()
+    return git_directory
+
+
+def project_groups(items: list[dict]) -> list[tuple[str, list[dict]]]:
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for item in items:
+        path = Path(item["path"])
+        repository = None
+        try:
+            for parent in (path, *path.parents):
+                repository = _git_directory(parent)
+                if repository is not None:
+                    break
+        except (OSError, RuntimeError):
+            repository = None
+        key = ("repository", str(repository)) if repository else ("path", str(path))
+        groups.setdefault(key, []).append(item)
+    return [
+        (
+            Path(value).parent.name if kind == "repository" and len(group) > 1 else "",
+            group,
+        )
+        for (kind, value), group in groups.items()
+    ]
+
+
+def appearance() -> dict[str, str]:
+    settings = read_object(DEFAULTS).get("appearance")
+    saved = settings if isinstance(settings, dict) else {}
+    return {
+        "density": "compact" if saved.get("density") == "compact" else "normal",
+        "font": "large" if saved.get("font") == "large" else "normal",
+        "language": str(saved["language"]) if saved.get("language") in ("en", "zh-Hant") else "zh-Hans",
+    }
+
+
+def save_appearance(density: str, font: str, language: str) -> None:
+    if (density not in {"normal", "compact"} or font not in {"normal", "large"}
+            or language not in {"zh-Hans", "zh-Hant", "en"}):
+        raise ValueError("无效的外观设置")
+    settings = read_object(DEFAULTS)
+    settings["appearance"] = {"density": density, "font": font, "language": language}
+    save_object(DEFAULTS, settings)
 
 
 def project_paths() -> list[str]:

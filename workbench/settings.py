@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -14,17 +15,24 @@ from typing import Any
 from shiny import reactive, render, ui
 
 from .config import (
-    BINARY,
     add_project,
+    appearance,
     binary_problem,
+    check_model,
     delete_provider,
     describe_platform,
     discover_runners,
+    disabled_models,
+    edit_project,
     project_paths,
     providers,
+    public_catalog,
     remove_project,
+    reorder_project,
+    resolve_binary,
     runner_choice,
-    save_cwd,
+    save_appearance,
+    save_enabled_models,
     save_provider as write_provider,
     save_runner_choice,
 )
@@ -60,12 +68,7 @@ def register_settings(wb: Workbench) -> None:
     @reactive.event(input.save_defaults)
     async def save_settings() -> None:
         try:
-            cwd = str(input.settings_cwd() or "").strip()
-            if not cwd or not Path(cwd).is_dir():
-                raise ValueError("请填写存在的工作目录")
-            save_cwd(cwd)
             save_runner_choice(str(input.settings_runner() or ""))
-            wb.project_cwd.set(str(Path(cwd)))
             wb.settings_status.set(binary_problem() or "已保存")
             wb.refresh_threads()
             wb.touch_sidebar()
@@ -217,6 +220,7 @@ def register_settings(wb: Workbench) -> None:
             wb.settings_status.set(f"已添加项目：{entry['name']}")
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"添加失败：{exc}")
+
     def load_picker(path: str) -> None:
         """列目录；失败时保留上一个位置并把原因写在面板里。"""
         try:
@@ -297,7 +301,7 @@ def register_settings(wb: Workbench) -> None:
     @reactive.effect
     @reactive.event(input.picker_confirm)
     def picker_confirm() -> None:
-        current = wb.read(wb.picker_path)
+        current = str(input.picker_path() or wb.read(wb.picker_path)).strip()
         if not current:
             wb.picker_error.set("请选择一个目录")
             return
@@ -311,7 +315,6 @@ def register_settings(wb: Workbench) -> None:
         wb.refresh_threads()
         wb.touch_sidebar()
         wb.settings_status.set(f"已添加项目：{entry['name']}")
-
 
     @reactive.effect
     @reactive.event(input.project_remove)
@@ -356,19 +359,121 @@ def register_settings(wb: Workbench) -> None:
             error=wb.picker_error.get(),
         )
 
+    @reactive.effect
+    @reactive.event(input.save_appearance)
+    async def update_appearance() -> None:
+        try:
+            save_appearance(
+                str(input.workspace_density() or "normal"),
+                str(input.workspace_font() or "normal"),
+                str(input.workspace_language() or "zh-Hans"),
+            )
+        except (ValueError, OSError) as error:
+            wb.settings_status.set(str(error))
+            return
+        await session.send_custom_message("workspace_appearance", {**appearance()})
+        wb.settings_status.set("外观已保存")
+
+    @reactive.effect
+    @reactive.event(input.project_edit)
+    def open_project_settings() -> None:
+        path = str(input.project_edit() or "")
+        project = next((item for item in wb.projects() if item["path"] == path), None)
+        if project is None:
+            return
+        wb.project_edit_path.set(path)
+        ui.modal_show(
+            ui.modal(
+                ui.input_text("project_label", "项目名称", value=project["name"]),
+                ui.input_select(
+                    "project_order",
+                    "位置",
+                    {"": "保持", "up": "上移一位", "pin": "移到顶部"},
+                ),
+                title="项目设置",
+                easy_close=True,
+                footer=ui.div(
+                    ui.modal_button("取消"),
+                    ui.input_action_button("save_project_edit", "保存"),
+                ),
+            ),
+            session=session,
+        )
+
+    @reactive.effect
+    @reactive.event(input.save_project_edit)
+    def save_project_edit() -> None:
+        try:
+            edit_project(
+                wb.project_edit_path.get(),
+                name=str(input.project_label() or ""),
+                move=str(input.project_order() or ""),
+            )
+        except (ValueError, OSError) as error:
+            wb.list_status.set(str(error))
+            return
+        ui.modal_remove(session=session)
+        wb.touch_sidebar()
+
+    @reactive.effect
+    @reactive.event(input.project_reorder)
+    def save_project_order() -> None:
+        payload = input.project_reorder()
+        if not isinstance(payload, dict):
+            return
+        try:
+            reorder_project(
+                str(payload.get("source") or ""), str(payload.get("before") or "")
+            )
+        except (ValueError, OSError) as error:
+            wb.list_status.set(str(error))
+            return
+        wb.touch_sidebar()
+
+    @reactive.effect
+    @reactive.event(input.save_model_visibility)
+    async def save_model_visibility() -> None:
+        try:
+            save_enabled_models(list(input.enabled_models() or ()))
+            await wb.push_model_catalog()
+            wb.settings_status.set("模型选择已保存")
+        except (ValueError, OSError) as error:
+            wb.settings_status.set(str(error))
+
+    @reactive.effect
+    @reactive.event(input.test_model)
+    async def test_model() -> None:
+        try:
+            message = await asyncio.to_thread(
+                check_model, str(input.test_model_key() or "")
+            )
+        except (ValueError, OSError) as error:
+            message = str(error)
+        wb.settings_status.set(message)
+
     @output
     @render.ui
     def settings_panel() -> Any:
-        wb.sidebar_revision.get()  # 项目/服务商变更后需要重绘
+        open_settings = bool(wb.settings_open.get())
+        if not open_settings:
+            return None
+        wb.sidebar_revision.get()
         return build_settings(
-            open=bool(wb.settings_open.get()),
+            open=True,
             providers=providers(),
             runners=discover_runners(),
             runner_selected=runner_choice(),
             runner_hint=binary_problem() or "",
             platform_text=describe_platform(),
-            binary_name=BINARY.name,
+            binary_name=resolve_binary().name,
             provider_selected=wb.provider_selected.get(),
             provider_mode=wb.provider_mode.get(),
             status=wb.settings_status.get(),
+            section=wb.read_input("settings_section", "runner"),
+            appearance=appearance(),
+            model_options={
+                f"{item['provider']}/{item['id']}": f"{item['name']} · {item['provider']}"
+                for item in public_catalog()
+            },
+            disabled=disabled_models(),
         )
