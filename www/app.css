@@ -1,0 +1,565 @@
+/* Pi Rust 工作台对参考样式的补充（不改 chat.css 本体） */
+
+/* ── 输入区：单一卡片，控件放底栏 ───────────────────────────────── */
+.chat-compose-shell {
+  width: 80%;
+  margin: 0 auto;
+  padding: 6px 0 16px;
+}
+
+.chat-compose-shell .bslib-input-submit-textarea {
+  margin-bottom: 0 !important;
+}
+
+.chat-compose-shell .bslib-input-submit-textarea > .control-label {
+  display: none !important;
+}
+
+.bslib-submit-textarea-container {
+  border: 0;
+  border-radius: 12px;
+  background: #f4f5f7;
+  padding: 10px 12px 8px;
+  transition: background 120ms ease;
+}
+.bslib-submit-textarea-container:focus-within { background: #f1f3f7; }
+
+.bslib-submit-textarea-container textarea.form-control {
+  border: 0 !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 2px 2px 4px;
+  min-height: 58px;
+  max-height: 160px;
+  resize: none;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: #252a31;
+}
+
+.bslib-submit-textarea-container textarea.form-control:focus {
+  outline: none;
+  box-shadow: none !important;
+}
+
+.bslib-submit-textarea-container > footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 0 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+
+.bslib-submit-textarea-container .bslib-toolbar {
+  flex: 1;
+  min-width: 0;
+  margin: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+}
+
+/* 底栏控件排布 */
+.compose-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+.compose-toolbar > div {
+  min-width: 0;
+}
+
+/* 附件按钮 + 隐藏原生 input */
+.agent-attachment-pick {
+  flex: 0 0 auto;
+  width: 28px;
+}
+.agent-attachment-pick > div {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.agent-attach-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #7a808a;
+  cursor: pointer;
+  font-size: 14px;
+  padding: 0;
+}
+.agent-attach-btn:hover { background: #eef1f4; color: #384152; }
+
+/* 模型 / 思考等级：无边框文字按钮风格 */
+.compose-toolbar .agent-config-select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 190px;
+}
+.compose-toolbar .selectize-control {
+  width: 100%;
+  min-width: 84px;
+}
+.compose-toolbar .selectize-control.single .selectize-input > div,
+.compose-toolbar .selectize-control.single .selectize-input > input {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compose-toolbar .selectize-control.single .selectize-input {
+  min-height: 28px;
+  max-height: 28px;
+  overflow: hidden;
+  padding: 3px 20px 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+  color: #4b5563;
+  line-height: 20px;
+}
+.compose-toolbar .selectize-control.single .selectize-input:hover { background: #eef1f4; }
+.compose-toolbar .selectize-control.single .selectize-input.focus {
+  border-color: #9bbcff;
+  background: #fff;
+  box-shadow: none;
+}
+.compose-toolbar .selectize-control.single .selectize-input::after {
+  right: 7px;
+  top: 50%;
+  margin-top: -2px;
+  border-color: #7a808a transparent transparent;
+}
+.compose-toolbar .selectize-dropdown {
+  font-size: 12px;
+  border: 1px solid #d7dce5;
+  border-radius: 7px;
+  margin-top: 2px;
+}
+
+/* 上下文占用百分比：贴住发送按钮左侧（绝对定位，不参与工具栏流式排布） */
+.bslib-submit-textarea-container > footer {
+  position: relative;
+}
+.compose-toolbar .compose-context {
+  position: absolute;
+  right: 46px;
+  bottom: 7px;
+  margin: 0;
+  color: #7a808a;
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.compose-toolbar .compose-context:empty { display: none; }
+
+/* 圆形发送按钮 */
+.nb-send-btn {
+  width: 32px !important;
+  height: 32px !important;
+  min-width: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50% !important;
+  padding: 0 !important;
+  font-size: 14px;
+  flex: 0 0 auto;
+}
+
+/* ── 已选附件预览 ──────────────────────────────────────────────── */
+.attachment-preview-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: 80%;
+  margin: 4px auto 0;
+}
+.attachment-preview-row .attachment-chip {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #eef1f4;
+  color: #4b5563;
+  font-size: 11.5px;
+}
+
+/* ── 线程行：右侧悬浮图标 ──────────────────────────────────────── */
+.thread-row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 4px;
+  /* chat.css 里左侧 18px 是给 subagent 树预留的缩进，本项目没有子会话，收回到与文件夹行一致 */
+  padding: 5px 6px 5px 8px;
+}
+.thread-row.is-child { padding-left: 8px; }
+.thread-row.is-child::before { content: none; border: 0; }
+.thread-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.thread-row:hover .thread-row-actions,
+.thread-row.active .thread-row-actions,
+.thread-row:focus-within .thread-row-actions {
+  opacity: 1;
+}
+.thread-row-action {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #7a808a;
+  font-size: 12px;
+  padding: 0;
+  cursor: pointer;
+}
+.thread-row-action:hover { background: #dfe4ec; color: #252a31; }
+.thread-row-action-archive:hover { background: #fdeaea; color: #b3261e; }
+
+/* 原位重命名输入框 */
+.thread-rename-input {
+  width: 100%;
+  min-width: 0;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid #9bbcff;
+  border-radius: 5px;
+  background: #fff;
+  color: #252a31;
+  font-size: 13px;
+  outline: none;
+}
+
+/* ── 侧栏 ──────────────────────────────────────────────────────── */
+/* Shiny 把 input_action_button 渲染成 .btn，需要压过 Bootstrap 外观 */
+.sidebar .side-action.btn,
+.sidebar .side-action.btn-default,
+.sidebar .side-action.btn:focus,
+.sidebar .side-action.btn:active,
+.sidebar .side-action.btn:focus-visible {
+  width: 100%;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent !important;
+  color: #252a31;
+  padding: 0 10px;
+  margin-bottom: 4px;
+  font-size: 14px;
+  font-weight: 400;
+  text-align: left;
+  box-shadow: none !important;
+  outline: none;
+}
+.sidebar .side-action.btn:hover { background: #eef0f4 !important; color: #252a31; }
+
+.sidebar-status {
+  min-height: 16px;
+  margin: 0 0 6px 6px;
+  color: #7a808a;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+/* 线程行图标尺寸统一 */
+.thread-provider-icon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  margin-right: 4px;
+  object-fit: contain;
+}
+
+/* ── 设置弹窗 ──────────────────────────────────────────────────── */
+.settings-panel .nb-modal-dialog {
+  width: min(520px, calc(100vw - 48px));
+  max-height: min(84vh, 760px);
+  overflow: auto;
+}
+.settings-panel .nb-modal-dialog .form-group {
+  margin-bottom: 8px;
+}
+.settings-panel .nb-modal-dialog .control-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #4b5563;
+  margin-bottom: 2px;
+}
+.settings-panel .nb-modal-dialog hr {
+  margin: 10px 0;
+  border-top: 1px solid #edf0f4;
+}
+.settings-status {
+  align-self: center;
+  margin-left: 6px;
+  color: #7a808a;
+  font-size: 11.5px;
+}
+
+/* ── 空会话引导 ────────────────────────────────────────────────── */
+#chat_renderer_host .nb-thread.is-active:empty::after {
+  content: "输入一条消息开始对话；也可以先选模型和思考等级";
+  display: block;
+  margin: 64px auto 0;
+  max-width: 420px;
+  text-align: center;
+  color: #8a919c;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+@media (max-width: 900px) {
+  .chat-compose-shell,
+  .attachment-preview-row { width: 94%; }
+  .compose-toolbar { flex-wrap: wrap; }
+  .compose-toolbar .compose-context { margin-left: 0; }
+}
+
+
+/* ── 模型选择器（文字按钮 + 搜索弹层）────────────────────────────── */
+.model-config { position: relative; }
+.model-select-hidden { display: none !important; }
+
+.model-picker-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 220px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #252a31;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.model-picker-btn:hover { background: #e8ebf1; }
+.model-picker-btn i { font-size: 10px; color: #9aa1ad; }
+.model-picker-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-picker-pop {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 400;
+  width: min(360px, 78vw);
+  padding: 10px;
+  border: 1px solid #e3e7ee;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
+}
+.model-search {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid #d7dce5;
+  border-radius: 8px;
+  background: #fff;
+  color: #252a31;
+  font-size: 12.5px;
+  outline: none;
+}
+.model-search:focus { border-color: #9bbcff; box-shadow: 0 0 0 3px rgba(36, 107, 254, 0.1); }
+
+.model-list {
+  margin-top: 8px;
+  max-height: 268px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: #c8cdd6 transparent;
+}
+.model-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.model-item:hover { background: #f4f5f7; }
+.model-item.is-active { background: #eef4ff; }
+.model-item-name { font-size: 12.5px; font-weight: 600; color: #252a31; }
+.model-item-meta {
+  font-size: 11px;
+  color: #7a808a;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-empty { padding: 10px; color: #7a808a; font-size: 12px; }
+
+/* 思考等级：去掉边框，只留文字与箭头 */
+.thinking-config select.form-select {
+  height: auto;
+  padding: 3px 20px 3px 6px;
+  border: 0;
+  border-radius: 7px;
+  background-color: transparent;
+  background-position: right 4px center;
+  color: #252a31;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.thinking-config select.form-select:hover { background-color: #e8ebf1; }
+.thinking-config select.form-select:focus { box-shadow: none; border: 0; }
+
+/* 侧栏：项目段头与项目行操作 */
+.side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 8px 2px 6px;
+}
+.side-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.sidebar-scroll:hover .side-head-actions { opacity: 1; }
+.side-head-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #8a919d;
+  font-size: 12px;
+}
+.side-head-action:hover { background: #eef0f4; color: #3c4250; }
+
+.project-section .folder-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px 0 4px;
+  border-radius: 8px;
+}
+.project-section .folder-row:hover { background: #f2f4f7; }
+.project-caret,
+.project-name-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: #1f2530;
+  font: inherit;
+  padding: 0;
+}
+.project-caret {
+  width: 18px;
+  justify-content: center;
+  color: #98a0ac;
+  font-size: 10px;
+  flex: none;
+}
+.project-name-btn {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  text-align: left;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+.project-name-btn .folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folder-count {
+  color: #a2a9b4;
+  font-size: 11px;
+  font-weight: 500;
+  flex: none;
+}
+.project-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.project-section .folder-row:hover .project-actions { opacity: 1; }
+.project-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #8a919d;
+  font-size: 11px;
+}
+.project-action:hover { background: #e4e8ef; color: #2f3540; }
+.project-action.is-danger:hover { background: #fdeaea; color: #d8453c; }
+
+/* 侧栏空态 */
+.side-empty {
+  padding: 26px 18px;
+  text-align: center;
+}
+.side-empty-title { color: #3c4250; font-size: 12.5px; font-weight: 600; }
+.side-empty-desc { margin-top: 5px; color: #98a0ac; font-size: 11.5px; line-height: 1.5; }
+.side-empty-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 6px 12px;
+  border: 1px solid #dfe3ea;
+  border-radius: 8px;
+  background: #fff;
+  color: #2f3540;
+  font-size: 12px;
+}
+.side-empty-btn:hover { background: #f5f7fa; }

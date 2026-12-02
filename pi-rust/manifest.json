@@ -1,0 +1,21 @@
+{
+  "version": "0.12.40",
+  "target": "x86_64-pc-windows-msvc",
+  "source": "https://github.com/yannelli/pi-rust/releases/tag/v0.12.40",
+  "archiveSha256": "a5b03fab88abc91f059fe932b73729d68767cecc7f25a244841a2c8d4cd9f369",
+  "binarySha256": "4fbc6aa4ef75bf94196cd4b710df7bb71e1c4cb028cdbf2409b08db7321df885",
+  "runners": [
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "file": "bin/pi.exe",
+      "sha256": "4fbc6aa4ef75bf94196cd4b710df7bb71e1c4cb028cdbf2409b08db7321df885",
+      "size": 89424384
+    },
+    {
+      "target": "x86_64-unknown-linux-musl",
+      "file": "bin/x86_64-unknown-linux-musl/pi",
+      "sha256": "7cc72df461a35d7991d0be4e77ca110373c344d84ffc982f3790bd5086dcbcbd",
+      "size": 74748144
+    }
+  ]
+}

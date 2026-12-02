@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.log
+
+# 本机私有数据：模型服务商密钥、会话存档、附件、工作区
+runtime-data/
+.env
+.env.*
+
+# 第三方运行器二进制（体积大，按 README 自行放置）
+pi-rust/bin/
+
+# 参考项目（独立仓库，不并入本仓库）
+pi-web/
