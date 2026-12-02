@@ -237,7 +237,7 @@ class Workbench:
                 "provider": i["provider"],
                 "id": i["id"],
             }
-            for i in public_catalog(enabled_only=True)
+            for i in public_catalog()
         ]
         ui.update_select(
             "model",

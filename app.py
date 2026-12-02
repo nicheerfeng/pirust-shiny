@@ -75,7 +75,7 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
 
 app = App(
     build_app_ui(
-        catalog=public_catalog(enabled_only=True),
+        catalog=public_catalog(),
         model_choices=MODEL_CHOICES,
         default_model=PI_DEFAULT_MODEL,
         default_effort=PI_DEFAULT_EFFORT,

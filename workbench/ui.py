@@ -812,11 +812,8 @@ def build_settings(
     status: str,
     section: str = "runner",
     appearance: dict[str, str] | None = None,
-    model_options: dict[str, str] | None = None,
-    disabled: frozenset[str] = frozenset(),
 ) -> Any:
     appearance = appearance or {}
-    model_options = model_options or {}
     active = " active" if open else ""
     runner_options = {"": "自动（按当前系统）"}
     for item in runners:
@@ -890,49 +887,8 @@ def build_settings(
             class_="settings-block",
         )
     elif active_section == "models":
-        # 模型区 = 服务商卡片 + 现有的「输入区可选模型」（内容保持不变）
-        pane = ui.div(
-            provider_card,
-            ui.div(
-                ui.div(
-                    localized("输入区可选模型", "Composer models", "輸入區可選模型"),
-                    class_="settings-block-title",
-                ),
-                ui.div(
-                    settings_row(
-                        "启用的模型",
-                        None,
-                        description="只影响输入区的模型选择器，不影响已保存的服务商",
-                        children=ui.input_selectize(
-                            "enabled_models",
-                            None,
-                            choices=model_options,
-                            selected=[key for key in model_options if key not in disabled],
-                            multiple=True,
-                        ),
-                    ),
-                    settings_row(
-                        "连通性检查",
-                        ui.input_selectize("test_model_key", None, choices=model_options),
-                        description="向所选服务商发一条极短的试用请求",
-                    ),
-                    class_="settings-card",
-                ),
-                ui.div(
-                    ui.tags.button(
-                        "发送试用请求",
-                        type="button",
-                        class_="nb-modal-btn",
-                        onclick="Shiny.setInputValue('test_model', Math.random(), {priority: 'event'})",
-                    ),
-                    action_button(
-                        "save_model_visibility", "保存可选模型", "nb-modal-btn nb-modal-btn-primary"
-                    ),
-                    class_="settings-actions",
-                ),
-                class_="settings-block",
-            ),
-        )
+        # 模型区只保留服务商管理；输入区的可选模型与连通性检查已下线
+        pane = ui.div(provider_card, class_="settings-block")
     else:
         pane = ui.div(
             ui.div(localized("外观", "Appearance", "外觀"), class_="settings-block-title"),

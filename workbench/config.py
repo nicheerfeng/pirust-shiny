@@ -11,10 +11,7 @@ import os
 import platform
 from copy import deepcopy
 from pathlib import Path
-from time import monotonic
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .kernel import (
     BIN_ROOT,
@@ -256,67 +253,6 @@ def providers() -> dict:
     return result
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def check_model(model_key: str) -> str:
-    provider, separator, model = model_key.partition("/")
-    config = providers().get(provider, {})
-    if not separator or not any(
-        item.get("id") == model for item in config.get("models", [])
-    ):
-        raise ValueError("请选择一个已配置的模型")
-    address = str(config.get("baseUrl") or "").rstrip("/")
-    parsed = urlsplit(address)
-    if (
-        parsed.scheme not in {"https", "http"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("服务地址无效")
-    key = str(config.get("apiKey") or "")
-    headers = {"Content-Type": "application/json"}
-    prompt = "Reply with OK."
-    protocol = config.get("api")
-    messages = [{"role": "user", "content": prompt}]
-    if protocol == "anthropic-messages":
-        suffix = "/messages"
-        headers["anthropic-version"] = "2023-06-01"
-        if key:
-            headers["x-api-key"] = key
-        payload = {"model": model, "max_tokens": 32, "messages": messages}
-    elif protocol == "openai-responses":
-        suffix = "/responses"
-        payload = {"model": model, "max_output_tokens": 32, "input": prompt}
-    elif protocol == "openai-completions":
-        suffix = "/chat/completions"
-        payload = {"model": model, "max_tokens": 32, "messages": messages}
-    else:
-        raise ValueError("该服务商的协议不支持连通性检查")
-    if key and protocol != "anthropic-messages":
-        headers["Authorization"] = f"Bearer {key}"
-    request = Request(
-        address + suffix,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    start = monotonic()
-    try:
-        with build_opener(_NoRedirect()).open(request, timeout=12) as response:
-            status = response.status
-    except HTTPError as error:
-        raise ValueError(f"服务返回状态 {error.code}") from None
-    except (URLError, OSError):
-        raise ValueError("无法连接服务或请求超时") from None
-    return f"{model} 返回状态 {status}，耗时 {monotonic() - start:.1f} 秒"
-
-
 def _as_int(value: object) -> int:
     try:
         return int(str(value))
@@ -324,29 +260,7 @@ def _as_int(value: object) -> int:
         return 0
 
 
-def disabled_models() -> frozenset[str]:
-    raw = read_object(DEFAULTS).get("disabled_models")
-    return (
-        frozenset(item for item in raw if isinstance(item, str))
-        if isinstance(raw, list)
-        else frozenset()
-    )
-
-
-def save_enabled_models(enabled: list[str]) -> None:
-    choices = {f"{entry['provider']}/{entry['id']}" for entry in public_catalog()}
-    selected = set(enabled)
-    if not selected <= choices:
-        raise ValueError("模型清单已变化，请重新打开设置")
-    if choices and not selected:
-        raise ValueError("请至少启用一个模型")
-    settings = read_object(DEFAULTS)
-    settings["disabled_models"] = sorted(choices - selected)
-    save_object(DEFAULTS, settings)
-
-
-def public_catalog(*, enabled_only: bool = False) -> list[dict]:
-    disabled = disabled_models() if enabled_only else frozenset()
+def public_catalog() -> list[dict]:
     return [
         {
             "provider": provider,
@@ -358,7 +272,6 @@ def public_catalog(*, enabled_only: bool = False) -> list[dict]:
         }
         for provider, config in providers().items()
         for model in config.get("models", [])
-        if f"{provider}/{model['id']}" not in disabled
     ]
 
 
@@ -482,7 +395,7 @@ def remember(model: str, thinking: str) -> None:
 
 def first_model() -> str:
     """配置里的第一个模型，用作兜底。"""
-    for item in public_catalog(enabled_only=True):
+    for item in public_catalog():
         return f"{item['provider']}/{item['id']}"
     return ""
 
@@ -493,7 +406,7 @@ def resolve_model(candidate: str) -> str:
     if candidate and candidate in available:
         return candidate
     latest = recent()["model"]
-    if latest and latest in available and latest not in disabled_models():
+    if latest and latest in available:
         return latest
     return first_model()
 

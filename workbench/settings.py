@@ -18,21 +18,17 @@ from .config import (
     add_project,
     appearance,
     binary_problem,
-    check_model,
     delete_provider,
     describe_platform,
     discover_runners,
-    disabled_models,
     edit_project,
     project_paths,
     providers,
-    public_catalog,
     remove_project,
     reorder_project,
     resolve_binary,
     runner_choice,
     save_appearance,
-    save_enabled_models,
     save_provider as write_provider,
     save_runner_choice,
 )
@@ -430,27 +426,6 @@ def register_settings(wb: Workbench) -> None:
             return
         wb.touch_sidebar()
 
-    @reactive.effect
-    @reactive.event(input.save_model_visibility)
-    async def save_model_visibility() -> None:
-        try:
-            save_enabled_models(list(input.enabled_models() or ()))
-            await wb.push_model_catalog()
-            wb.settings_status.set("模型选择已保存")
-        except (ValueError, OSError) as error:
-            wb.settings_status.set(str(error))
-
-    @reactive.effect
-    @reactive.event(input.test_model)
-    async def test_model() -> None:
-        try:
-            message = await asyncio.to_thread(
-                check_model, str(input.test_model_key() or "")
-            )
-        except (ValueError, OSError) as error:
-            message = str(error)
-        wb.settings_status.set(message)
-
     @output
     @render.ui
     def settings_panel() -> Any:
@@ -468,9 +443,4 @@ def register_settings(wb: Workbench) -> None:
             status=wb.settings_status.get(),
             section=wb.input_value("settings_section", "runner"),
             appearance=appearance(),
-            model_options={
-                f"{item['provider']}/{item['id']}": f"{item['name']} · {item['provider']}"
-                for item in public_catalog()
-            },
-            disabled=disabled_models(),
         )
