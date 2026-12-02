@@ -827,28 +827,6 @@ def build_settings(
         if runner_hint
         else ui.span("就绪", class_="settings-pill is-ok")
     )
-    def accordion(name: str, title: Any, summary: str, body: Any) -> Any:
-        opened = name == active_section
-        return ui.div(
-            ui.tags.button(
-                ui.span(title, class_="acc-title"),
-                ui.span(summary, class_="acc-summary"),
-                ui.tags.i(class_="bi bi-chevron-down acc-chevron", **{"aria-hidden": "true"}),
-                type="button",
-                class_="acc-head",
-                aria_expanded="true" if opened else "false",
-                onclick=(
-                    "Shiny.setInputValue('settings_section', "
-                    f"'{'' if opened else name}', {{priority: 'event'}})"
-                ),
-            ),
-            ui.div(
-                ui.div(body, class_="acc-body-inner"),
-                class_="acc-body",
-            ),
-            class_="acc-section" + (" is-open" if opened else ""),
-        )
-
     runner_body = ui.div(
         ui.div(
             settings_row(
@@ -871,7 +849,7 @@ def build_settings(
             ),
             class_="settings-card",
         ),
-        class_="acc-stack",
+        class_="settings-stack",
     )
 
     models_body = ui.div(
@@ -879,7 +857,7 @@ def build_settings(
         ui.div(provider_form("", {}, is_new=True), class_="provider-card-shell is-editing")
         if provider_mode == "create"
         else None,
-        class_="acc-stack",
+        class_="settings-stack",
     )
 
     appearance_body = ui.div(
@@ -917,37 +895,36 @@ def build_settings(
             ),
             class_="settings-card",
         ),
-        class_="acc-stack",
+        class_="settings-stack",
     )
 
-    language_labels = {"zh-Hans": "简体中文", "zh-Hant": "繁體中文", "en": "English"}
-    density_labels = {"normal": "标准", "compact": "紧凑"}
-    provider_count = len(providers)
-    sections = (
-        accordion(
-            "runner",
-            localized("运行器", "Runtime", "執行器"),
-            runner_hint or f"就绪 · {binary_name}",
-            runner_body,
-        ),
-        accordion(
-            "models",
-            localized("模型", "Models", "模型"),
-            f"{provider_count} 个服务商",
-            models_body,
-        ),
-        accordion(
-            "appearance",
-            localized("外观", "Appearance", "外觀"),
-            " · ".join(
-                (
-                    language_labels.get(appearance.get("language", "zh-Hans"), "简体中文"),
-                    density_labels.get(str(appearance.get("density")), "标准"),
-                )
-            ),
-            appearance_body,
-        ),
+    rail = ui.div(
+        *[
+            ui.tags.button(
+                label,
+                type="button",
+                class_="settings-rail-item"
+                + (" is-active" if name == active_section else ""),
+                onclick=(
+                    "Shiny.setInputValue('settings_section', "
+                    f"'{name}', {{priority: 'event'}})"
+                ),
+            )
+            for name, label in (
+                ("runner", localized("运行器", "Runtime", "執行器")),
+                ("models", localized("模型", "Models", "模型")),
+                ("appearance", localized("外观", "Appearance", "外觀")),
+            )
+        ],
+        class_="settings-rail",
     )
+
+    if active_section == "runner":
+        pane = runner_body
+    elif active_section == "models":
+        pane = models_body
+    else:
+        pane = appearance_body
 
     return ui.div(
         ui.div(
@@ -961,7 +938,7 @@ def build_settings(
                 ),
                 class_="settings-sheet-head",
             ),
-            ui.div(*sections, class_="settings-sheet-body"),
+            ui.div(rail, ui.div(pane, class_="settings-pane"), class_="settings-sheet-body"),
             ui.div(
                 ui.tags.span(status, class_="settings-status"),
                 wbtn("关闭", "cancel_settings", kind="ghost"),
