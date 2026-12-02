@@ -593,13 +593,22 @@
 	flex: none;
 }
 
-.provider-body {
+/* 面板：芯片与表单互斥，同一位置展开，行永远在 */
+.provider-panel {
 	display: grid;
 	grid-template-rows: 0fr;
 	transition: grid-template-rows 0.16s ease;
 }
 
-.provider-card.is-open .provider-body {
+.provider-card.is-open .provider-chips-panel {
+	grid-template-rows: 1fr;
+}
+
+.provider-card.is-editing .provider-chips-panel {
+	grid-template-rows: 0fr;
+}
+
+.provider-card.is-editing .provider-form-panel {
 	grid-template-rows: 1fr;
 }
 
@@ -609,7 +618,8 @@
 	padding: 0 10px;
 }
 
-.provider-card.is-open .provider-body-inner {
+.provider-card.is-open .provider-chips-panel .provider-body-inner,
+.provider-card.is-editing .provider-form-panel .provider-body-inner {
 	padding: 0 10px 9px;
 }
 
@@ -694,11 +704,17 @@
 }
 
 /* 服务商表单：卡片内联展开 */
-.provider-card-shell.is-editing {
-	border: 1px solid #cfdcef;
-	border-radius: 8px;
+.provider-card.is-editing {
+	border-color: #cfdcef;
 	background: #fbfdff;
-	padding: 6px 10px 8px;
+}
+
+.provider-card.is-editing .provider-line {
+	cursor: default;
+}
+
+.provider-card.is-editing .provider-name {
+	color: #2457d6;
 }
 
 .provider-form-head {

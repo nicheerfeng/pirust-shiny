@@ -632,7 +632,7 @@ def build_attachment_preview(uploads: list[dict]) -> Any:
 # ── 设置面板 ──────────────────────────────────────────────────────────────────
 
 
-def provider_actions(name: str) -> Any:
+def provider_actions(name: str, *, editing: bool = False) -> Any:
     def icon(action: str, glyph: str, title: str, extra: str = "") -> Any:
         return ui.tags.button(
             ui.tags.i(class_=glyph),
@@ -646,6 +646,11 @@ def provider_actions(name: str) -> Any:
             ),
         )
 
+    if editing:
+        return ui.div(
+            icon("copy", "bi bi-clipboard", "复制地址"),
+            class_="provider-actions",
+        )
     return ui.div(
         icon("edit", "bi bi-pencil", "编辑"),
         icon("copy", "bi bi-clipboard", "复制地址"),
@@ -654,58 +659,63 @@ def provider_actions(name: str) -> Any:
     )
 
 
-def provider_summary(name: str, config_of: dict, *, expanded: bool) -> Any:
-    """服务商折叠成一行：名称、地址摘要、模型数；展开后才是芯片明细。"""
+def provider_card(name: str, config_of: dict, *, expanded: bool, editing: bool) -> Any:
+    """一张卡片两种面板：摘要行常驻，下面在「模型芯片」与「编辑表单」之间切换。"""
     models_of = config_of.get("models") or []
     chips = [str(m.get("id") or "") for m in models_of][:8]
     extra = len(models_of) - len(chips)
     has_key = bool(str(config_of.get("apiKey") or "").strip())
-    return ui.div(
-        ui.div(
-            ui.tags.button(
-                ui.span(class_="provider-dot" + ("" if has_key else " is-muted")),
-                ui.span(name, class_="provider-name"),
-                ui.span(str(config_of.get("baseUrl") or ""), class_="provider-url"),
-                ui.span(str(config_of.get("api") or ""), class_="provider-api"),
-                ui.span(f"{len(models_of)} 个模型", class_="provider-count"),
-                ui.tags.i(class_="bi bi-chevron-down provider-chevron", **{"aria-hidden": "true"}),
-                type="button",
-                class_="provider-line",
-                aria_expanded="true" if expanded else "false",
-                onclick=(
-                    "Shiny.setInputValue('provider_open', "
-                    f"'{name}', {{priority: 'event'}})"
-                ),
+    row = ui.div(
+        ui.tags.button(
+            ui.span(class_="provider-dot" + ("" if has_key else " is-muted")),
+            ui.span(name, class_="provider-name"),
+            ui.span(str(config_of.get("baseUrl") or ""), class_="provider-url"),
+            ui.span(str(config_of.get("api") or ""), class_="provider-api"),
+            ui.span(f"{len(models_of)} 个模型", class_="provider-count"),
+            ui.tags.i(
+                class_="bi bi-chevron-down provider-chevron", **{"aria-hidden": "true"}
             ),
-            provider_actions(name),
-            class_="provider-row",
+            type="button",
+            class_="provider-line",
+            aria_expanded="true" if expanded or editing else "false",
+            onclick=(
+                "Shiny.setInputValue('provider_open', "
+                f"'{name}', {{priority: 'event'}})"
+            ),
         ),
+        provider_actions(name, editing=editing),
+        class_="provider-row",
+    )
+    chips_panel = ui.div(
         ui.div(
             ui.div(
-                ui.div(
-                    *[ui.span(chip, class_="provider-chip") for chip in chips if chip],
-                    (ui.span(f"+{extra}", class_="provider-chip is-more") if extra > 0 else None),
-                    class_="provider-chips",
-                ) if chips else ui.div("还没有模型", class_="provider-empty"),
-                class_="provider-body-inner",
-            ),
-            class_="provider-body",
+                *[ui.span(chip, class_="provider-chip") for chip in chips if chip],
+                (ui.span(f"+{extra}", class_="provider-chip is-more") if extra > 0 else None),
+                class_="provider-chips",
+            )
+            if chips
+            else ui.div("还没有模型", class_="provider-empty"),
+            class_="provider-body-inner",
         ),
-        class_="provider-card" + (" is-open" if expanded else ""),
+        class_="provider-panel provider-chips-panel",
     )
+    form_panel = (
+        ui.div(
+            ui.div(provider_form(name, config_of, is_new=False), class_="provider-body-inner"),
+            class_="provider-panel provider-form-panel",
+        )
+        if editing
+        else None
+    )
+    classes = ["provider-card"]
+    if expanded or editing:
+        classes.append("is-open")
+    if editing:
+        classes.append("is-editing")
+    return ui.div(row, chips_panel, form_panel, class_=" ".join(classes))
 
 
 def provider_cards(providers: dict, editing: str = "", selected: str = "") -> Any:
-    """折叠列表 + 就地展开：选中哪张卡片就展开哪张，编辑在卡片内完成。"""
-    cards = [
-        ui.div(
-            provider_form(name, config_of, is_new=False)
-            if name == editing
-            else provider_summary(name, config_of, expanded=name == selected),
-            class_="provider-card-shell" + (" is-editing" if name == editing else ""),
-        )
-        for name, config_of in providers.items()
-    ]
     return ui.div(
         ui.div(
             ui.div(
@@ -716,20 +726,24 @@ def provider_cards(providers: dict, editing: str = "", selected: str = "") -> An
             wbtn("添加服务商", "provider_new", kind="ghost", icon="bi bi-plus-lg"),
             class_="settings-block-head",
         ),
-        *cards,
-        ui.div("还没有配置服务商", class_="settings-empty") if not cards else None,
+        *[
+            provider_card(
+                name,
+                config_of,
+                expanded=name == selected,
+                editing=name == editing,
+            )
+            for name, config_of in providers.items()
+        ],
+        ui.div("还没有配置服务商", class_="settings-empty") if not providers else None,
         class_="provider-list",
     )
 
 
 def provider_form(selected: str, draft: dict, *, is_new: bool) -> Any:
-    """服务商表单：作为卡片内联展开，不再需要「返回列表」。"""
+    """服务商表单：只输出字段与操作行，卡片行仍在上方。"""
     draft_models = draft.get("models") or [{"id": "模型标识"}]
     return ui.div(
-        ui.div(
-            ui.span("新建服务商" if is_new else f"编辑 · {selected}", class_="provider-form-title"),
-            class_="provider-form-head",
-        ),
         ui.div(
             ui.div(
                 settings_row(
@@ -869,7 +883,16 @@ def build_settings(
             provider_selected if provider_mode == "edit" else "",
             provider_selected,
         ),
-        ui.div(provider_form("", {}, is_new=True), class_="provider-card-shell is-editing")
+        ui.div(
+            ui.div(
+                ui.div(ui.span("新建服务商", class_="provider-name"), class_="provider-row"),
+                ui.div(
+                    ui.div(provider_form("", {}, is_new=True), class_="provider-body-inner"),
+                    class_="provider-panel provider-form-panel",
+                ),
+                class_="provider-card is-open is-editing",
+            )
+        )
         if provider_mode == "create"
         else None,
         class_="settings-stack",

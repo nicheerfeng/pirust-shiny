@@ -82,8 +82,12 @@ def register_settings(wb: Workbench) -> None:
     @reactive.effect
     @reactive.event(input.provider_open)
     def provider_open() -> None:
-        """点服务商那一行：展开/收起它的模型明细。"""
+        """点服务商那一行：展开/收起模型明细；编辑态下点行只是收起编辑。"""
         name = str(input.provider_open() or "")
+        if wb.provider_mode.get() != "browse":
+            wb.provider_mode.set("browse")
+            wb.provider_selected.set(name)
+            return
         wb.provider_selected.set("" if name == wb.provider_selected.get() else name)
 
     @reactive.effect
@@ -176,30 +180,6 @@ def register_settings(wb: Workbench) -> None:
     def track_provider() -> None:
         # 设置面板本身不读 provider_edit（会形成循环依赖），由这里中转
         wb.provider_selected.set(str(input.provider_edit() or ""))
-
-    @reactive.effect
-    @reactive.event(input.provider_edit)
-    def edit_provider() -> None:
-        name = str(input.provider_edit() or "")
-        provider = providers().get(name, {})
-        ui.update_text("provider_id", value=name, session=session)
-        ui.update_text(
-            "provider_url", value=str(provider.get("baseUrl") or ""), session=session
-        )
-        ui.update_select(
-            "provider_api",
-            selected=str(provider.get("api") or "openai-completions"),
-            session=session,
-        )
-        ui.update_text_area(
-            "provider_models",
-            value=json.dumps(
-                provider.get("models") or [{"id": "模型标识"}],
-                ensure_ascii=False,
-                indent=2,
-            ),
-            session=session,
-        )
 
     @reactive.effect
     @reactive.event(input.model_catalog_request)
@@ -436,7 +416,6 @@ def register_settings(wb: Workbench) -> None:
     @output
     @render.ui
     def settings_panel() -> Any:
-        wb.sidebar_revision.get()
         return build_settings(
             open=bool(wb.settings_open.get()),
             providers=providers(),

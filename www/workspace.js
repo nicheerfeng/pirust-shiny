@@ -289,6 +289,40 @@
 		document.addEventListener("dragend", () => {
 			dragged = null;
 		});
+		// 设置面板：编辑反馈先本地生效，滚动位置在重绘后还原
+		let paneScroll = 0;
+		document.addEventListener(
+			"scroll",
+			(event) => {
+				const pane = event.target;
+				if (pane instanceof Element && pane.classList.contains("settings-pane"))
+					paneScroll = pane.scrollTop;
+			},
+			true,
+		);
+		document.addEventListener(
+			"click",
+			(event) => {
+				const edit = event.target.closest?.(".provider-actions .wbtn-icon[title='编辑']");
+				if (edit) {
+					edit.closest(".provider-card")?.classList.add("is-editing");
+					return;
+				}
+				const cancel = event.target.closest?.(".provider-form-actions .wbtn-ghost");
+				if (cancel) cancel.closest(".provider-card")?.classList.remove("is-editing");
+			},
+			true,
+		);
+		if (window.jQuery) {
+			window
+				.jQuery(document)
+				.on("shiny:value", (event) => {
+					if (event.target?.id !== "settings_panel") return;
+					const pane = document.querySelector(".settings-pane");
+					if (pane) pane.scrollTop = paneScroll;
+				});
+		}
+
 		document.addEventListener("selectionchange", () => {
 			clearTimeout(quoteTimer);
 			quoteTimer = setTimeout(showQuoteButton, 120);

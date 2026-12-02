@@ -24,6 +24,32 @@ from .kernel import (
     workspace_path,
 )
 
+# ── 读取缓存 ──────────────────────────────────────────────────────────────────
+# 设置面板每次重绘都会问到配置与运行器；这里按文件（目录）mtime 缓存，
+# 渲染期只读内存，写入后 mtime 变化会自动失效。
+
+_documents: dict[Path, tuple[int, dict]] = {}
+_runners: tuple[int, list[dict]] | None = None
+_binary: tuple[tuple[str, int], Path] | None = None
+
+
+def _stamp(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _document(path: Path) -> dict:
+    stamp = _stamp(path)
+    cached = _documents.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    value = read_object(path)
+    _documents[path] = (stamp, value)
+    return value
+
+
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 # ── 平台与运行器 ──────────────────────────────────────────────────────────────
@@ -72,8 +98,13 @@ def discovers_on_host(target: str | None) -> bool:
 
 def discover_runners() -> list[dict]:
     """扫描 pi-rust/bin，返回可选运行器列表（按目标三元组排序）。"""
+    global _runners
+    stamp = _stamp(BIN_ROOT)
+    if _runners is not None and _runners[0] == stamp:
+        return [dict(item) for item in _runners[1]]
     found: list[dict] = []
     if not BIN_ROOT.is_dir():
+        _runners = (stamp, found)
         return found
     for entry in sorted(BIN_ROOT.iterdir()):
         if entry.is_dir():
@@ -109,7 +140,7 @@ def discover_runners() -> list[dict]:
 def runner_choice() -> str:
     """用户显式选择的运行器 id；空表示按当前平台自动。"""
     try:
-        value = read_object(DEFAULTS).get("runner")
+        value = _document(DEFAULTS).get("runner")
     except (OSError, ValueError):
         return ""
     return value if isinstance(value, str) else ""
@@ -117,7 +148,7 @@ def runner_choice() -> str:
 
 def save_runner_choice(value: str) -> None:
     """保存运行器选择（空字符串 = 按当前平台自动），并刷新进程内解析结果。"""
-    data = read_object(DEFAULTS)
+    data = _document(DEFAULTS)
     if value:
         data["runner"] = value
     else:
@@ -143,10 +174,15 @@ def binary_candidates() -> list[Path]:
 
 def resolve_binary() -> Path:
     """返回实际存在的运行器路径；都不存在时返回首选路径，便于提示缺失。"""
-    for path in binary_candidates():
-        if path.is_file():
-            return path
-    return binary_candidates()[0]
+    global _binary
+    chosen = runner_choice()
+    stamp = _stamp(BIN_ROOT)
+    if _binary is not None and _binary[0] == (chosen, stamp):
+        return _binary[1]
+    candidates = binary_candidates()
+    found = next((path for path in candidates if path.is_file()), candidates[0])
+    _binary = ((chosen, stamp), found)
+    return found
 
 
 def binary_available() -> bool:
@@ -164,12 +200,11 @@ def binary_problem() -> str | None:
     """给出缺失、不可执行或平台不匹配的具体原因，正常时返回 None。"""
     chosen = runner_choice()
     path = BINARY
+    runners = discover_runners()
     if chosen and not path.is_file():
         return f"选择的运行器不存在：{path}"
     if chosen:
-        target = next(
-            (r["target"] for r in discover_runners() if r["id"] == chosen), chosen
-        )
+        target = next((r["target"] for r in runners if r["id"] == chosen), chosen)
         if not discovers_on_host(target):
             return (
                 f"已选择 {target} 运行器，但它不能在 {platform.system()} 上运行；"
@@ -247,7 +282,7 @@ def normalize_provider(value: dict, key: str = "") -> dict:
 
 
 def providers() -> dict:
-    result = read_object(MODELS).get("providers", {})
+    result = _document(MODELS).get("providers", {})
     if not isinstance(result, dict):
         raise ValueError("模型配置中的服务商必须是对象")
     return result
@@ -355,19 +390,19 @@ def scrub(text: str, secrets: tuple[str, ...] | None = None) -> str:
 
 def defaults() -> dict:
     """保留 cwd 读取；model/thinking 不再作为用户可配置项。"""
-    result = read_object(DEFAULTS)
+    result = _document(DEFAULTS)
     return {"cwd": str(result.get("cwd") or "")}
 
 
 def save_cwd(cwd: str) -> None:
-    data = read_object(DEFAULTS)
+    data = _document(DEFAULTS)
     data["cwd"] = str(workspace_path(cwd))
     save_object(DEFAULTS, data)
 
 
 def recent() -> dict:
     """最近一次实际使用的模型与思考等级（新会话沿用）。"""
-    value = read_object(DEFAULTS).get("recent")
+    value = _document(DEFAULTS).get("recent")
     if not isinstance(value, dict):
         return {"model": "", "thinking": ""}
     return {
@@ -385,7 +420,7 @@ def remember(model: str, thinking: str) -> None:
         return
     if model == current["model"] and thinking == current["thinking"]:
         return
-    data = read_object(DEFAULTS)
+    data = _document(DEFAULTS)
     data["recent"] = {
         "model": model or current["model"],
         "thinking": thinking or current["thinking"],
@@ -426,7 +461,7 @@ def resolve_thinking(candidate: str, levels: list[str]) -> str:
 
 def projects() -> list[dict]:
     """已挂载的项目列表；旧版只有单个 cwd 时自动迁移成第一条项目。"""
-    data = read_object(DEFAULTS)
+    data = _document(DEFAULTS)
     raw = data.get("projects")
     items: list[dict] = []
     if isinstance(raw, list):
@@ -450,7 +485,7 @@ def projects() -> list[dict]:
 
 
 def _save_projects(items: list[dict]) -> None:
-    data = read_object(DEFAULTS)
+    data = _document(DEFAULTS)
     data["projects"] = items
     data.pop("cwd", None)
     save_object(DEFAULTS, data)
@@ -559,7 +594,7 @@ def project_groups(items: list[dict]) -> list[tuple[str, list[dict]]]:
 
 
 def appearance() -> dict[str, str]:
-    settings = read_object(DEFAULTS).get("appearance")
+    settings = _document(DEFAULTS).get("appearance")
     saved = settings if isinstance(settings, dict) else {}
     return {
         "density": "compact" if saved.get("density") == "compact" else "normal",
@@ -577,7 +612,7 @@ def save_appearance(density: str, font: str, language: str) -> None:
         or language not in {"zh-Hans", "zh-Hant", "en"}
     ):
         raise ValueError("无效的外观设置")
-    settings = read_object(DEFAULTS)
+    settings = _document(DEFAULTS)
     settings["appearance"] = {"density": density, "font": font, "language": language}
     save_object(DEFAULTS, settings)
 
