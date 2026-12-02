@@ -654,44 +654,54 @@ def provider_actions(name: str) -> Any:
     )
 
 
-def provider_summary(name: str, config_of: dict) -> Any:
+def provider_summary(name: str, config_of: dict, *, expanded: bool) -> Any:
+    """服务商折叠成一行：名称、地址摘要、模型数；展开后才是芯片明细。"""
     models_of = config_of.get("models") or []
-    chips = [str(m.get("id") or "") for m in models_of][:6]
+    chips = [str(m.get("id") or "") for m in models_of][:8]
     extra = len(models_of) - len(chips)
     has_key = bool(str(config_of.get("apiKey") or "").strip())
     return ui.div(
         ui.div(
-            ui.div(
+            ui.tags.button(
                 ui.span(class_="provider-dot" + ("" if has_key else " is-muted")),
                 ui.span(name, class_="provider-name"),
-                class_="provider-title",
+                ui.span(str(config_of.get("baseUrl") or ""), class_="provider-url"),
+                ui.span(str(config_of.get("api") or ""), class_="provider-api"),
+                ui.span(f"{len(models_of)} 个模型", class_="provider-count"),
+                ui.tags.i(class_="bi bi-chevron-down provider-chevron", **{"aria-hidden": "true"}),
+                type="button",
+                class_="provider-line",
+                aria_expanded="true" if expanded else "false",
+                onclick=(
+                    "Shiny.setInputValue('provider_open', "
+                    f"'{name}', {{priority: 'event'}})"
+                ),
             ),
             provider_actions(name),
-            class_="provider-head",
+            class_="provider-row",
         ),
         ui.div(
-            ui.span(str(config_of.get("baseUrl") or ""), class_="provider-url"),
-            ui.span(" · ", class_="provider-sep"),
-            ui.span(str(config_of.get("api") or ""), class_="provider-api"),
-            ui.span(f" · {len(models_of)} 个模型", class_="provider-count"),
-            class_="provider-meta",
+            ui.div(
+                ui.div(
+                    *[ui.span(chip, class_="provider-chip") for chip in chips if chip],
+                    (ui.span(f"+{extra}", class_="provider-chip is-more") if extra > 0 else None),
+                    class_="provider-chips",
+                ) if chips else ui.div("还没有模型", class_="provider-empty"),
+                class_="provider-body-inner",
+            ),
+            class_="provider-body",
         ),
-        ui.div(
-            *[ui.span(chip, class_="provider-chip") for chip in chips if chip],
-            (ui.span(f"+{extra}", class_="provider-chip is-more") if extra > 0 else None),
-            class_="provider-chips",
-        ) if chips else None,
-        class_="provider-card",
+        class_="provider-card" + (" is-open" if expanded else ""),
     )
 
 
-def provider_cards(providers: dict, editing: str = "") -> Any:
-    """每张卡片自己展开成表单：编辑不再切换整页，其它卡片保持原状。"""
+def provider_cards(providers: dict, editing: str = "", selected: str = "") -> Any:
+    """折叠列表 + 就地展开：选中哪张卡片就展开哪张，编辑在卡片内完成。"""
     cards = [
         ui.div(
             provider_form(name, config_of, is_new=False)
             if name == editing
-            else provider_summary(name, config_of),
+            else provider_summary(name, config_of, expanded=name == selected),
             class_="provider-card-shell" + (" is-editing" if name == editing else ""),
         )
         for name, config_of in providers.items()
@@ -708,6 +718,7 @@ def provider_cards(providers: dict, editing: str = "") -> Any:
         ),
         *cards,
         ui.div("还没有配置服务商", class_="settings-empty") if not cards else None,
+        class_="provider-list",
     )
 
 
@@ -853,7 +864,11 @@ def build_settings(
     )
 
     models_body = ui.div(
-        provider_cards(providers, provider_selected if provider_mode == "edit" else ""),
+        provider_cards(
+            providers,
+            provider_selected if provider_mode == "edit" else "",
+            provider_selected,
+        ),
         ui.div(provider_form("", {}, is_new=True), class_="provider-card-shell is-editing")
         if provider_mode == "create"
         else None,

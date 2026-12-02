@@ -80,6 +80,13 @@ def register_settings(wb: Workbench) -> None:
         wb.provider_mode.set("create")
 
     @reactive.effect
+    @reactive.event(input.provider_open)
+    def provider_open() -> None:
+        """点服务商那一行：展开/收起它的模型明细。"""
+        name = str(input.provider_open() or "")
+        wb.provider_selected.set("" if name == wb.provider_selected.get() else name)
+
+    @reactive.effect
     @reactive.event(input.provider_edit_open)
     def provider_edit_open() -> None:
         if wb.provider_selected.get():
