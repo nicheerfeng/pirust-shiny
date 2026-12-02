@@ -29,12 +29,15 @@ TITLE = "选择项目目录"
 
 # ── 资源与控件 ────────────────────────────────────────────────────────────────
 
+
 def read_asset(filename: str) -> str:
     return (ASSET_DIR / filename).read_text(encoding="utf-8")
 
 
 def choices(values: list[str], empty_label: str | None = None) -> dict[str, str]:
-    return {v: (empty_label if v == "" and empty_label is not None else v) for v in values}
+    return {
+        v: (empty_label if v == "" and empty_label is not None else v) for v in values
+    }
 
 
 def action_button(input_id: str, label: str, class_name: str = "nb-modal-btn") -> Any:
@@ -48,7 +51,7 @@ def action_button(input_id: str, label: str, class_name: str = "nb-modal-btn") -
 
 def wrap_desc(text: str, width: int = 20) -> str:
     raw = str(text or "")
-    return "\n".join(raw[i: i + width] for i in range(0, len(raw), width))
+    return "\n".join(raw[i : i + width] for i in range(0, len(raw), width))
 
 
 def settings_row(
@@ -66,12 +69,20 @@ def settings_row(
     )
     head = ui.div(
         left,
-        (ui.div(control, class_="settings-row-control") if control is not None else None),
+        (
+            ui.div(control, class_="settings-row-control")
+            if control is not None
+            else None
+        ),
         class_="settings-row-head",
     )
     return ui.div(
         head,
-        (ui.div(children, class_="settings-row-body") if children is not None else None),
+        (
+            ui.div(children, class_="settings-row-body")
+            if children is not None
+            else None
+        ),
         class_="settings-row",
     )
 
@@ -87,11 +98,14 @@ def total_tokens(value: Any) -> int:
 
 # ── 侧栏 ──────────────────────────────────────────────────────────────────────
 
+
 def thread_row(item: ThreadMeta, active_sid: str, runtime: ChatRuntime) -> Any:
     active = " active" if item.sid == active_sid else ""
     badge_text = (
-        "RUN" if runtime.is_generating(item.sid)
-        else "LOAD" if runtime.is_loading(item.sid)
+        "RUN"
+        if runtime.is_generating(item.sid)
+        else "LOAD"
+        if runtime.is_loading(item.sid)
         else "Done"
     )
 
@@ -126,7 +140,9 @@ def thread_row(item: ThreadMeta, active_sid: str, runtime: ChatRuntime) -> Any:
         ui.div(
             row_action("rename", "bi bi-pencil", "重命名"),
             row_action("fork", "bi bi-git", "从末尾分叉"),
+            row_action("export", "bi bi-box-arrow-down", "导出 Markdown"),
             row_action("archive", "bi bi-archive", "归档"),
+            row_action("delete", "bi bi-trash3", "删除（进回收站）"),
             class_="thread-row-actions",
         ),
         ui.tags.span(badge_text, {"data-sid": item.sid}, class_="thread-badge"),
@@ -142,7 +158,9 @@ def thread_rows(
     root_limit: int | None = None,
     placeholder: bool = True,
 ) -> list[Any]:
-    rows = [thread_row(item, active_sid, runtime) for item in items[:root_limit] if item.sid]
+    rows = [
+        thread_row(item, active_sid, runtime) for item in items[:root_limit] if item.sid
+    ]
     if not rows and placeholder:
         rows.append(ui.div("还没有会话", class_="thread-row"))
     return rows
@@ -154,12 +172,16 @@ def sidebar_head() -> Any:
         ui.div(
             ui.tags.button(
                 ui.tags.i(class_="bi bi-arrow-clockwise"),
-                type="button", class_="side-head-action", title="刷新会话",
+                type="button",
+                class_="side-head-action",
+                title="刷新会话",
                 onclick="Shiny.setInputValue('refresh_threads', Math.random(), {priority: 'event'})",
             ),
             ui.tags.button(
                 ui.tags.i(class_="bi bi-plus-lg"),
-                type="button", class_="side-head-action", title="添加项目",
+                type="button",
+                class_="side-head-action",
+                title="添加项目",
                 onclick="Shiny.setInputValue('project_add_open', Math.random(), {priority: 'event'})",
             ),
             class_="side-head-actions",
@@ -168,12 +190,21 @@ def sidebar_head() -> Any:
     )
 
 
-def project_section(entry: dict, items: list[ThreadMeta], active_sid: str, runtime: ChatRuntime,
-                    *, collapsed: bool, expanded: bool) -> Any:
+def project_section(
+    entry: dict,
+    items: list[ThreadMeta],
+    active_sid: str,
+    runtime: ChatRuntime,
+    *,
+    collapsed: bool,
+    expanded: bool,
+) -> Any:
     is_open = not collapsed
     rows: list[Any] = []
     if is_open:
-        rows = thread_rows(items, active_sid, runtime, None if expanded else 8, placeholder=False)
+        rows = thread_rows(
+            items, active_sid, runtime, None if expanded else 8, placeholder=False
+        )
         if len(items) > 8:
             rows.append(
                 ui.tags.button(
@@ -186,19 +217,28 @@ def project_section(entry: dict, items: list[ThreadMeta], active_sid: str, runti
     return ui.div(
         ui.div(
             ui.tags.button(
-                ui.tags.i(class_="bi bi-chevron-down" if is_open else "bi bi-chevron-right"),
-                type="button", class_="project-caret", onclick=toggle,
+                ui.tags.i(
+                    class_="bi bi-chevron-down" if is_open else "bi bi-chevron-right"
+                ),
+                type="button",
+                class_="project-caret",
+                onclick=toggle,
             ),
             ui.tags.button(
                 ui.span("📂", class_="folder-icon"),
                 ui.span(entry["name"], class_="folder-name"),
                 ui.span(str(len(items)), class_="folder-count"),
-                type="button", class_="project-name-btn", title=entry["path"], onclick=toggle,
+                type="button",
+                class_="project-name-btn",
+                title=entry["path"],
+                onclick=toggle,
             ),
             ui.div(
                 ui.tags.button(
                     ui.tags.i(class_="bi bi-plus-lg"),
-                    type="button", class_="project-action", title="在此项目新建会话",
+                    type="button",
+                    class_="project-action",
+                    title="在此项目新建会话",
                     onclick=(
                         "Shiny.setInputValue('new_thread', "
                         f"{{cwd: {json.dumps(entry['path'])}}}, {{priority: 'event'}})"
@@ -206,7 +246,9 @@ def project_section(entry: dict, items: list[ThreadMeta], active_sid: str, runti
                 ),
                 ui.tags.button(
                     ui.tags.i(class_="bi bi-x-lg"),
-                    type="button", class_="project-action is-danger", title="从列表移除（不删除磁盘文件）",
+                    type="button",
+                    class_="project-action is-danger",
+                    title="从列表移除（不删除磁盘文件）",
                     onclick=(
                         "Shiny.setInputValue('project_remove', "
                         f"{json.dumps(entry['path'])}, {{priority: 'event'}})"
@@ -228,7 +270,8 @@ def empty_projects() -> Any:
         ui.tags.button(
             ui.tags.i(class_="bi bi-folder-plus"),
             ui.span("添加项目"),
-            type="button", class_="side-empty-btn",
+            type="button",
+            class_="side-empty-btn",
             onclick="Shiny.setInputValue('project_add_open', Math.random(), {priority: 'event'})",
         ),
         class_="side-empty",
@@ -265,18 +308,23 @@ def build_sidebar(
     collapsed: frozenset[str] = frozenset(),
     expanded: bool = False,
     loading: bool = False,
+    hits: list[dict] | None = None,
 ) -> Any:
     """只显示挂在项目下的会话：移除项目即从界面消失。"""
     if loading and not threads:
         return sidebar_skeleton()
 
     def match(item: ThreadMeta) -> bool:
-        return (not keyword or keyword in item.title.lower() or keyword in item.sid.lower()) \
-            and bool(item.cwd)
+        return (
+            not keyword or keyword in item.title.lower() or keyword in item.sid.lower()
+        ) and bool(item.cwd)
 
-    mounted = {str(Path(entry["path"]).resolve()).casefold(): entry for entry in projects}
+    mounted = {
+        str(Path(entry["path"]).resolve()).casefold(): entry for entry in projects
+    }
     visible = [
-        item for item in threads
+        item
+        for item in threads
         if match(item) and str(Path(item.cwd).resolve()).casefold() in mounted
     ]
     buckets: dict[str, list[ThreadMeta]] = {}
@@ -284,32 +332,155 @@ def build_sidebar(
         buckets.setdefault(str(Path(item.cwd).resolve()).casefold(), []).append(item)
 
     sections = [
-        project_section(entry, buckets.get(key, []), active_sid, runtime,
-                        collapsed=entry["path"] in collapsed, expanded=expanded)
+        project_section(
+            entry,
+            buckets.get(key, []),
+            active_sid,
+            runtime,
+            collapsed=entry["path"] in collapsed,
+            expanded=expanded,
+        )
         for key, entry in mounted.items()
     ]
     if not projects:
         sections.append(empty_projects())
 
     archived_visible = [
-        item for item in archived
+        item
+        for item in archived
         if match(item) and str(Path(item.cwd).resolve()).casefold() in mounted
     ]
     if archived_visible:
         sections.append(
             ui.div(
                 ui.div("已归档", class_="side-section-title"),
-                ui.div(*thread_rows(archived_visible, active_sid, runtime), class_="thread-list"),
+                ui.div(
+                    *thread_rows(archived_visible, active_sid, runtime),
+                    class_="thread-list",
+                ),
                 class_="side-section",
             )
         )
 
-    return ui.div(sidebar_head(), ui.div(*sections, class_="side-sections"), class_="sidebar-scroll")
+    return ui.div(
+        sidebar_head(),
+        ui.div(*sections, class_="side-sections"),
+        class_="sidebar-scroll",
+    )
+
+
+def search_hit(hit: dict) -> Any:
+    """一条正文命中：会话名 + 角色 + 片段，点击跳到该会话。"""
+    sid = str(hit.get("sid") or "")
+    role = "我" if str(hit.get("role") or "") == "user" else "助手"
+    return ui.div(
+        ui.div(
+            ui.span(str(hit.get("title") or "未命名会话"), class_="search-hit-title"),
+            ui.span(role, class_="search-hit-role"),
+            class_="search-hit-head",
+        ),
+        ui.div(str(hit.get("snippet") or ""), class_="search-hit-snippet"),
+        class_="search-hit",
+        onclick=f"Shiny.setInputValue('thread_select', '{sid}', {{priority: 'event'}})",
+    )
+
+
+def picker_row(entry: dict) -> Any:
+    return ui.div(
+        ui.tags.i(class_="bi bi-folder2", **{"aria-hidden": "true"}),
+        ui.span(str(entry.get("name") or "")),
+        class_="picker-row",
+        title=str(entry.get("path") or ""),
+        onclick=(
+            "Shiny.setInputValue('picker_enter', "
+            f"{json.dumps(str(entry.get('path') or ''))}, {{priority: 'event'}})"
+        ),
+    )
+
+
+def build_picker_panel(
+    *,
+    open: bool,
+    path: str,
+    parent: str,
+    directories: list[dict],
+    drives: list[dict],
+    error: str = "",
+) -> Any:
+    """进程内目录浏览器：列子目录、上下走、新建文件夹、选中即添加项目。"""
+    active = " active" if open else ""
+    up_button = ui.tags.button(
+        ui.tags.i(class_="bi bi-arrow-up"),
+        type="button", class_="picker-icon-btn", title="上一级",
+        onclick="Shiny.setInputValue('picker_up', Math.random(), {priority: 'event'})",
+    ) if parent else None
+    drive_rows = (
+        ui.div(*[picker_row({"name": drive["name"], "path": drive["path"]}) for drive in drives],
+               class_="picker-drives")
+        if drives else None
+    )
+    return ui.div(
+        ui.div(
+            ui.div(
+                ui.div("选择项目目录", class_="picker-title"),
+                ui.tags.button(
+                    ui.tags.i(class_="bi bi-x-lg"),
+                    type="button", class_="picker-icon-btn", title="关闭",
+                    onclick="Shiny.setInputValue('picker_close', Math.random(), {priority: 'event'})",
+                ),
+                class_="picker-head",
+            ),
+            ui.div(
+                up_button,
+                ui.input_text("picker_path", None, value=path, placeholder="输入路径后回车或点「前往」"),
+                ui.tags.button(
+                    "前往", type="button", class_="picker-go",
+                    onclick="Shiny.setInputValue('picker_go', Math.random(), {priority: 'event'})",
+                ),
+                class_="picker-pathbar",
+            ),
+            drive_rows,
+            ui.div(
+                *[picker_row(entry) for entry in directories],
+                ui.div("这个目录下没有子文件夹", class_="picker-empty") if not directories else None,
+                class_="picker-list",
+            ),
+            ui.div(
+                ui.input_text("picker_new_name", None, placeholder="新文件夹名"),
+                ui.tags.button(
+                    ui.tags.i(class_="bi bi-folder-plus"),
+                    type="button", class_="picker-icon-btn", title="在当前位置新建",
+                    onclick="Shiny.setInputValue('picker_mkdir', Math.random(), {priority: 'event'})",
+                ),
+                class_="picker-mkdir",
+            ),
+            (ui.div(error, class_="picker-error") if error else None),
+            ui.div(
+                ui.tags.span(path, class_="picker-current"),
+                ui.tags.button(
+                    "取消", type="button", class_="nb-modal-btn",
+                    onclick="Shiny.setInputValue('picker_close', Math.random(), {priority: 'event'})",
+                ),
+                ui.tags.button(
+                    "选择此目录", type="button", class_="nb-modal-btn nb-modal-btn-primary",
+                    onclick="Shiny.setInputValue('picker_confirm', Math.random(), {priority: 'event'})",
+                ),
+                class_="picker-footer",
+            ),
+            class_="picker-sheet",
+            onclick="event.stopPropagation()",
+        ),
+        class_=f"nb-modal picker-panel{active}",
+        onclick="Shiny.setInputValue('picker_close', Math.random(), {{priority: 'event'}})",
+    )
 
 
 def build_search_panel(*, open: bool) -> Any:
     active = " active" if open else ""
-    return ui.div(ui.input_text("thread_search", None, placeholder="搜索会话"), class_=f"search-panel{active}")
+    return ui.div(
+        ui.input_text("thread_search", None, placeholder="搜索会话"),
+        class_=f"search-panel{active}",
+    )
 
 
 def build_chat_title(title: str) -> Any:
@@ -320,12 +491,16 @@ def build_attachment_preview(uploads: list[dict]) -> Any:
     if not uploads:
         return None
     return ui.div(
-        *[ui.span(item.get("name", "文件"), class_="attachment-chip") for item in uploads],
+        *[
+            ui.span(item.get("name", "文件"), class_="attachment-chip")
+            for item in uploads
+        ],
         class_="attachment-preview-row",
     )
 
 
 # ── 设置面板 ──────────────────────────────────────────────────────────────────
+
 
 def provider_cards(providers: dict) -> Any:
     cards = []
@@ -338,28 +513,42 @@ def provider_cards(providers: dict) -> Any:
             ui.div(
                 ui.div(
                     ui.div(
-                        ui.span(class_="provider-dot" + ("" if has_key else " is-muted")),
+                        ui.span(
+                            class_="provider-dot" + ("" if has_key else " is-muted")
+                        ),
                         ui.span(name, class_="provider-name"),
                         class_="provider-title",
                     ),
                     ui.div(
                         ui.tags.button(
                             ui.tags.i(class_="bi bi-pencil"),
-                            type="button", class_="provider-action", title="编辑",
-                            onclick=("Shiny.setInputValue('provider_action', "
-                                     f"{{name: '{name}', action: 'edit'}}, {{priority: 'event'}})"),
+                            type="button",
+                            class_="provider-action",
+                            title="编辑",
+                            onclick=(
+                                "Shiny.setInputValue('provider_action', "
+                                f"{{name: '{name}', action: 'edit'}}, {{priority: 'event'}})"
+                            ),
                         ),
                         ui.tags.button(
                             ui.tags.i(class_="bi bi-clipboard"),
-                            type="button", class_="provider-action", title="复制地址",
-                            onclick=("Shiny.setInputValue('provider_action', "
-                                     f"{{name: '{name}', action: 'copy'}}, {{priority: 'event'}})"),
+                            type="button",
+                            class_="provider-action",
+                            title="复制地址",
+                            onclick=(
+                                "Shiny.setInputValue('provider_action', "
+                                f"{{name: '{name}', action: 'copy'}}, {{priority: 'event'}})"
+                            ),
                         ),
                         ui.tags.button(
                             ui.tags.i(class_="bi bi-trash3"),
-                            type="button", class_="provider-action is-danger", title="删除",
-                            onclick=("Shiny.setInputValue('provider_action', "
-                                     f"{{name: '{name}', action: 'delete'}}, {{priority: 'event'}})"),
+                            type="button",
+                            class_="provider-action is-danger",
+                            title="删除",
+                            onclick=(
+                                "Shiny.setInputValue('provider_action', "
+                                f"{{name: '{name}', action: 'delete'}}, {{priority: 'event'}})"
+                            ),
                         ),
                         class_="provider-actions",
                     ),
@@ -374,9 +563,15 @@ def provider_cards(providers: dict) -> Any:
                 ),
                 ui.div(
                     *[ui.span(chip, class_="provider-chip") for chip in chips if chip],
-                    (ui.span(f"+{extra}", class_="provider-chip is-more") if extra > 0 else None),
+                    (
+                        ui.span(f"+{extra}", class_="provider-chip is-more")
+                        if extra > 0
+                        else None
+                    ),
                     class_="provider-chips",
-                ) if chips else None,
+                )
+                if chips
+                else None,
                 class_="provider-card",
             )
         )
@@ -386,14 +581,17 @@ def provider_cards(providers: dict) -> Any:
             ui.tags.button(
                 ui.tags.i(class_="bi bi-plus-lg"),
                 ui.tags.span("添加服务商"),
-                type="button", class_="settings-add-btn",
+                type="button",
+                class_="settings-add-btn",
                 onclick="Shiny.setInputValue('provider_new', Math.random(), {priority: 'event'})",
             ),
             class_="settings-block-head",
         ),
         ui.div(
-            ui.div("服务商独立保存，密钥只存在本机。新会话使用最近一次的模型与思考等级。",
-                   class_="settings-block-desc"),
+            ui.div(
+                "服务商独立保存，密钥只存在本机。新会话使用最近一次的模型与思考等级。",
+                class_="settings-block-desc",
+            ),
             *cards,
             ui.div("还没有配置服务商", class_="settings-empty") if not cards else None,
             class_="provider-list",
@@ -405,48 +603,76 @@ def provider_form(selected: str, draft: dict) -> Any:
     draft_models = draft.get("models") or [{"id": "模型标识"}]
     return ui.div(
         settings_row(
-            "标识", None,
+            "标识",
+            None,
             description="仅字母、数字、点、下划线、短横线",
-            children=ui.input_text("provider_id", None, value=selected,
-                                   placeholder="例如 my-gateway"),
+            children=ui.input_text(
+                "provider_id", None, value=selected, placeholder="例如 my-gateway"
+            ),
         ),
         ui.div(
             ui.div(
-                settings_row("协议", ui.input_select(
-                    "provider_api", None,
-                    choices=["openai-completions", "openai-responses", "anthropic-messages"],
-                    selected=str(draft.get("api") or "openai-completions"),
-                )),
+                settings_row(
+                    "协议",
+                    ui.input_select(
+                        "provider_api",
+                        None,
+                        choices=[
+                            "openai-completions",
+                            "openai-responses",
+                            "anthropic-messages",
+                        ],
+                        selected=str(draft.get("api") or "openai-completions"),
+                    ),
+                ),
                 class_="settings-col",
             ),
             ui.div(
-                settings_row("密钥", None, description="留空保留原密钥",
-                             children=ui.input_password("provider_key", None, placeholder="sk-...")),
+                settings_row(
+                    "密钥",
+                    None,
+                    description="留空保留原密钥",
+                    children=ui.input_password(
+                        "provider_key", None, placeholder="sk-..."
+                    ),
+                ),
                 class_="settings-col",
             ),
             class_="settings-grid-2",
         ),
         settings_row(
-            "服务地址", None,
+            "服务地址",
+            None,
             description="HTTP 地址会被明文传输",
-            children=ui.input_text("provider_url", None, value=str(draft.get("baseUrl") or ""),
-                                   placeholder="https://api.example.com/v1"),
+            children=ui.input_text(
+                "provider_url",
+                None,
+                value=str(draft.get("baseUrl") or ""),
+                placeholder="https://api.example.com/v1",
+            ),
         ),
         settings_row(
-            "模型定义", None,
+            "模型定义",
+            None,
             description='JSON 数组，例如 [{"id": "gpt-5", "contextWindow": 200000}]',
-            children=ui.input_text_area("provider_models", None,
-                                        value=json.dumps(draft_models, ensure_ascii=False, indent=2),
-                                        rows=10),
+            children=ui.input_text_area(
+                "provider_models",
+                None,
+                value=json.dumps(draft_models, ensure_ascii=False, indent=2),
+                rows=10,
+            ),
         ),
         ui.div(
             ui.tags.button(
                 ui.tags.i(class_="bi bi-arrow-left"),
                 ui.tags.span("返回列表"),
-                type="button", class_="settings-link-btn",
+                type="button",
+                class_="settings-link-btn",
                 onclick="Shiny.setInputValue('provider_cancel', Math.random(), {priority: 'event'})",
             ),
-            action_button("save_provider", "保存服务商", "nb-modal-btn nb-modal-btn-primary"),
+            action_button(
+                "save_provider", "保存服务商", "nb-modal-btn nb-modal-btn-primary"
+            ),
             class_="settings-card-footer",
         ),
         class_="settings-card",
@@ -470,16 +696,19 @@ def build_settings(
     runner_options = {"": "自动（按当前系统）"}
     for item in runners:
         suffix = "" if item["matches_host"] else " · 非本机平台"
-        runner_options[item["id"]] = f'{item["label"]}{suffix}'
+        runner_options[item["id"]] = f"{item['label']}{suffix}"
 
     runner_state = (
-        ui.span("不可用", class_="settings-pill is-bad") if runner_hint
+        ui.span("不可用", class_="settings-pill is-bad")
+        if runner_hint
         else ui.span("就绪", class_="settings-pill is-ok")
     )
     if provider_mode == "browse":
         provider_card = provider_cards(providers)
     else:
-        provider_card = provider_form(provider_selected, providers.get(provider_selected, {}))
+        provider_card = provider_form(
+            provider_selected, providers.get(provider_selected, {})
+        )
 
     return ui.div(
         ui.div(
@@ -497,19 +726,35 @@ def build_settings(
                 ui.div(
                     ui.div("运行器", class_="settings-block-title"),
                     ui.div(
-                        settings_row("当前平台", ui.span(platform_text, class_="settings-mono"),
-                                     description="决定「自动」时加载哪个可执行文件"),
-                        settings_row("运行器", ui.input_select(
-                            "settings_runner", None, choices=runner_options, selected=runner_selected)),
-                        settings_row("状态", runner_state,
-                                     description=runner_hint or f"已加载 {binary_name}"),
+                        settings_row(
+                            "当前平台",
+                            ui.span(platform_text, class_="settings-mono"),
+                            description="决定「自动」时加载哪个可执行文件",
+                        ),
+                        settings_row(
+                            "运行器",
+                            ui.input_select(
+                                "settings_runner",
+                                None,
+                                choices=runner_options,
+                                selected=runner_selected,
+                            ),
+                        ),
+                        settings_row(
+                            "状态",
+                            runner_state,
+                            description=runner_hint or f"已加载 {binary_name}",
+                        ),
                         class_="settings-card",
                     ),
                     class_="settings-block",
                 ),
                 ui.div(
-                    (ui.div("模型服务商", class_="settings-block-title")
-                     if provider_mode != "browse" else None),
+                    (
+                        ui.div("模型服务商", class_="settings-block-title")
+                        if provider_mode != "browse"
+                        else None
+                    ),
                     provider_card,
                     class_="settings-block",
                 ),
@@ -518,7 +763,9 @@ def build_settings(
             ui.div(
                 ui.tags.span(status, class_="settings-status"),
                 action_button("cancel_settings", "关闭"),
-                action_button("save_defaults", "保存默认设置", "nb-modal-btn nb-modal-btn-primary"),
+                action_button(
+                    "save_defaults", "保存默认设置", "nb-modal-btn nb-modal-btn-primary"
+                ),
                 class_="settings-sheet-footer",
             ),
             class_="settings-sheet",
@@ -530,6 +777,7 @@ def build_settings(
 
 
 # ── 整页 ──────────────────────────────────────────────────────────────────────
+
 
 def build_head_content(catalog: list[dict]) -> Any:
     return ui.head_content(
@@ -543,13 +791,20 @@ def build_head_content(catalog: list[dict]) -> Any:
         ui.tags.style(read_asset("settings.css")),
         ui.tags.script(read_asset("marked.min.js")),
         ui.tags.script(
-            json.dumps({
-                "items": [
-                    {"key": f'{i["provider"]}/{i["id"]}', "name": i["name"],
-                     "provider": i["provider"], "id": i["id"]}
-                    for i in catalog
-                ]
-            }, ensure_ascii=False),
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "key": f"{i['provider']}/{i['id']}",
+                            "name": i["name"],
+                            "provider": i["provider"],
+                            "id": i["id"],
+                        }
+                        for i in catalog
+                    ]
+                },
+                ensure_ascii=False,
+            ),
             type="application/json",
             id="model-catalog-data",
         ),
@@ -678,7 +933,9 @@ def build_app_ui(
                         ui.card_header(ui.output_ui("chat_title")),
                         ui.card_body(
                             ui.div(
-                                ui.tags.div(id="chat_renderer_host", class_="nb-chat-host"),
+                                ui.tags.div(
+                                    id="chat_renderer_host", class_="nb-chat-host"
+                                ),
                                 ui.tags.div(
                                     "选择一个会话，或点击「新会话」",
                                     id="chat_renderer_placeholder",
@@ -708,6 +965,7 @@ def build_app_ui(
                 class_="main",
             ),
             ui.output_ui("settings_panel"),
+            ui.output_ui("project_picker"),
             class_="app-shell",
         ),
         height="100vh",
@@ -720,6 +978,7 @@ def build_app_ui(
 # Windows 走 IFileOpenDialog（资源管理器同款「选择文件夹」），macOS 走 osascript，
 # Linux 走 zenity / kdialog / yad；都不可用时回落到 tkinter。
 # 对话框在独立子进程里跑，不阻塞 Shiny 的事件循环。
+
 
 def _run(cmd: list[str], timeout: float = 600.0) -> str:
     try:
@@ -778,22 +1037,34 @@ def _windows_pick(title: str) -> str:
     item = c_void_p()
     display = c_wchar_p()
     try:
-        if ole32.CoCreateInstance(
-            byref(clsid_dialog), None, clsctx_inproc, byref(iid_dialog), byref(dialog),
-        ) != 0:
+        if (
+            ole32.CoCreateInstance(
+                byref(clsid_dialog),
+                None,
+                clsctx_inproc,
+                byref(iid_dialog),
+                byref(dialog),
+            )
+            != 0
+        ):
             raise OSError("无法创建目录对话框")
         options = c_ulong()
         method(dialog, 10, ctypes.c_long, POINTER(c_ulong))(dialog, byref(options))
         method(dialog, 9, ctypes.c_long, c_ulong)(
-            dialog, options.value | fos_pickfolders | fos_forcefilesystem | fos_pathmustexist
+            dialog,
+            options.value | fos_pickfolders | fos_forcefilesystem | fos_pathmustexist,
         )
         method(dialog, 17, ctypes.c_long, c_wchar_p)(dialog, title)
         if method(dialog, 3, ctypes.c_long, HWND)(dialog, None) != 0:
             return ""  # 用户取消
-        if method(dialog, 20, ctypes.c_long, POINTER(c_void_p))(dialog, byref(item)) != 0:
+        if (
+            method(dialog, 20, ctypes.c_long, POINTER(c_void_p))(dialog, byref(item))
+            != 0
+        ):
             return ""
         method(item, 5, ctypes.c_long, c_ulong, POINTER(c_wchar_p))(
-            item, sign_filesyspath, byref(display))
+            item, sign_filesyspath, byref(display)
+        )
         path = str(display.value or "").strip()
         if display:
             ole32.CoTaskMemFree(display)
@@ -817,7 +1088,15 @@ def _linux_pick(title: str) -> str:
         if out:
             return out
     if shutil.which("kdialog"):
-        out = _run(["kdialog", "--getexistingdirectory", os.path.expanduser("~"), "--title", title])
+        out = _run(
+            [
+                "kdialog",
+                "--getexistingdirectory",
+                os.path.expanduser("~"),
+                "--title",
+                title,
+            ]
+        )
         if out:
             return out
     if shutil.which("yad"):
@@ -865,4 +1144,6 @@ def pick_directory(title: str = TITLE) -> str | None:
 def picker_available() -> bool:
     if sys.platform.startswith("win") or sys.platform == "darwin":
         return True
-    return bool(shutil.which("zenity") or shutil.which("kdialog") or shutil.which("yad"))
+    return bool(
+        shutil.which("zenity") or shutil.which("kdialog") or shutil.which("yad")
+    )

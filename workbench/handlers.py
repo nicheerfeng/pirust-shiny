@@ -13,13 +13,21 @@ from shiny import reactive, render, ui
 
 from .agent import native_thread_id, provider_sid
 from .config import remember
+from .data import delete_thread
+from .data import export_markdown
 from .data import fork as fork_thread_data
 from .data import get as get_thread
+from .data import search_messages
 from .data import store_uploads
 from .data import update as update_thread
 from .state import Workbench
 from .transcript import ThreadMeta
-from .ui import build_attachment_preview, build_chat_title, build_search_panel, build_sidebar
+from .ui import (
+    build_attachment_preview,
+    build_chat_title,
+    build_search_panel,
+    build_sidebar,
+)
 
 
 def register(wb: Workbench) -> None:
@@ -98,6 +106,67 @@ def register(wb: Workbench) -> None:
             wb.touch_sidebar()
         elif action == "fork":
             await fork(wb)
+        elif action == "export":
+            await export(wb, sid)
+        elif action == "delete":
+            wb.delete_pending.set(sid)
+            ui.modal_show(
+                ui.modal(
+                    ui.p(f"删除会话「{wb.runtime.thread_title(sid, '该会话')}」？"),
+                    ui.p("会话目录会移入回收站，可还原；索引条目会被移除。",
+                         class_="settings-block-desc"),
+                    title="删除会话", easy_close=True,
+                    footer=ui.div(
+                        ui.modal_button("取消"),
+                        ui.input_action_button("thread_delete_yes", "删除", class_="btn-danger"),
+                    ),
+                ),
+                session=session,
+            )
+
+    @reactive.effect
+    @reactive.event(input.thread_delete_yes)
+    async def thread_delete_yes() -> None:
+        sid = wb.delete_pending.get()
+        wb.delete_pending.set("")
+        if not sid:
+            return
+        try:
+            row = get_thread(native_thread_id(sid))
+            service = wb.pool.get(sid)
+            if service is not None:
+                await wb.call(service, "close")
+                wb.pool.drop(sid)
+            await asyncio.to_thread(delete_thread, row)
+        except (ValueError, OSError, RuntimeError) as exc:
+            wb.list_status.set(f"删除失败：{exc}")
+            return
+        finally:
+            ui.modal_remove()
+        wb.runtime.drop_session(sid)
+        if wb.read(wb.active_sid) == sid:
+            wb.active_sid.set("")
+            wb.active_title.set("新会话")
+            await wb.push_renderer("switch", placeholder_text="请选择会话")
+        wb.refresh_threads()
+        wb.list_status.set("已删除，目录在回收站")
+        wb.touch_sidebar()
+
+    async def export(target: Workbench, sid: str) -> None:
+        """导出当前分支为 Markdown，由前端触发下载。"""
+        try:
+            row = get_thread(native_thread_id(sid))
+            content = await asyncio.to_thread(export_markdown, row)
+        except (ValueError, OSError) as exc:
+            target.list_status.set(f"导出失败：{exc}")
+            return
+        name = "".join(
+            c for c in row.title if c not in "/\\:*?\"<>|").strip() or row.id[:8]
+        await session.send_custom_message(
+            "nb_download",
+            {"name": f"{name}.md", "mime": "text/markdown;charset=utf-8", "content": content},
+        )
+        target.list_status.set(f"已导出：{name}.md")
 
     @reactive.effect
     @reactive.event(input.thread_rename)
@@ -116,8 +185,14 @@ def register(wb: Workbench) -> None:
             meta = wb.runtime.thread_meta.get(sid)
             if meta is not None:
                 wb.runtime.set_meta(
-                    ThreadMeta(sid, value, cwd=meta.cwd, source=meta.source,
-                               updated_at=meta.updated_at, provider=meta.provider)
+                    ThreadMeta(
+                        sid,
+                        value,
+                        cwd=meta.cwd,
+                        source=meta.source,
+                        updated_at=meta.updated_at,
+                        provider=meta.provider,
+                    )
                 )
             if wb.read(wb.active_sid) == sid:
                 wb.active_title.set(value)
@@ -207,7 +282,9 @@ def register(wb: Workbench) -> None:
             uploads,
         )
         await wb.start_turn(sid, text, attachments)
-        await session.send_custom_message("nb_clear_attachments", {"input_id": "chat_attachments"})
+        await session.send_custom_message(
+            "nb_clear_attachments", {"input_id": "chat_attachments"}
+        )
 
     @reactive.effect
     @reactive.event(input.chat_stop)
@@ -222,6 +299,23 @@ def register(wb: Workbench) -> None:
         task = wb.runtime.task_cache.get(sid)
         if task is not None and not task.done():
             task.cancel()
+
+    # ── 正文检索（按关键词缓存，避免每次按键都扫盘） ──────────────────────────
+
+    cache: dict[str, list[dict]] = {}
+
+    def search_hits(target: Workbench, keyword: str) -> list[dict]:
+        if keyword in cache:
+            return cache[keyword]
+        try:
+            found = search_messages(keyword, limit=24)
+        except (ValueError, OSError):
+            found = []
+        mapped = [{**hit, "sid": provider_sid("pi-rust", str(hit.get("id") or ""))} for hit in found]
+        if len(cache) > 8:
+            cache.pop(next(iter(cache)))
+        cache[keyword] = mapped
+        return mapped
 
     # ── 输出 ──────────────────────────────────────────────────────────────────
 
@@ -240,8 +334,11 @@ def register(wb: Workbench) -> None:
     def sidebar_threads() -> Any:
         wb.sidebar_revision.get()
         keyword = ""
+        hits: list[dict] = []
         if wb.search_open.get():
             keyword = str(input.thread_search() or "").strip().lower()
+            if len(keyword) >= 2:
+                hits = search_hits(wb, keyword)
         return build_sidebar(
             threads=wb.thread_list.get(),
             archived=wb.archived_list.get(),
@@ -252,6 +349,7 @@ def register(wb: Workbench) -> None:
             collapsed=wb.project_collapsed.get(),
             expanded=wb.threads_expanded.get(),
             loading=bool(wb.threads_loading.get()),
+            hits=hits,
         )
 
     @output

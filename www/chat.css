@@ -1749,3 +1749,105 @@ body {
     max-width: 94%;
   }
 }
+
+/* ── 工具调用结构化卡片 ───────────────────────────────────────────────── */
+.nb-tool {
+  border: 1px solid #e6ebf3;
+  border-radius: 8px;
+  background: #fbfcfe;
+  overflow: hidden;
+}
+
+.nb-tool-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  background: #f3f6fb;
+  font-size: 11px;
+}
+
+.nb-tool-name {
+  font-weight: 700;
+  color: #2457d6;
+}
+
+.nb-tool-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #55606e;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.nb-tool-status {
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  background: #e8edf5;
+  color: #55606e;
+}
+
+.nb-tool-status.is-done { background: #e4f5ea; color: #1f7a45; }
+.nb-tool-status.is-error { background: #fdeaea; color: #b3261e; }
+.nb-tool-status.is-pending { background: #eef2ff; color: #3b4cca; }
+
+.nb-tool-elapsed {
+  color: #8792a2;
+  font-size: 10px;
+}
+
+.nb-tool-more > summary {
+  cursor: pointer;
+  padding: 5px 9px;
+  font-size: 10px;
+  color: #6b7684;
+}
+
+.nb-tool-args,
+.nb-tool-output {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 26vh;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #0f172a;
+  color: #dbe4f3;
+}
+
+.nb-tool-args { background: #1d2534; }
+
+/* ── 本轮写入文件行 ───────────────────────────────────────────────────── */
+.nb-written {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding-left: 2px;
+}
+
+.nb-written-label {
+  font-size: 10px;
+  color: #8792a2;
+}
+
+.nb-written-chip {
+  border: 1px solid #dfe6f0;
+  background: #fff;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: #2f3a48;
+  cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.nb-written-chip:hover { background: #eef3fb; border-color: #c9d7ea; }
+.nb-written-chip.is-copied { background: #e4f5ea; border-color: #b9e2c9; color: #1f7a45; }

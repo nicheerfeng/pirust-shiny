@@ -1,14 +1,14 @@
 /* Pi Rust 工作台前端脚本：模型选择器、发送接管、行内重命名。 */
-(function () {
+(() => {
   function ready(fn) {
     if (!window.Shiny || typeof window.Shiny.addCustomMessageHandler !== "function") {
-      setTimeout(function () { ready(fn); }, 60);
+      setTimeout(() => { ready(fn); }, 60);
       return;
     }
     fn();
   }
-  ready(function () {
-    window.Shiny.addCustomMessageHandler("nb_clear_attachments", function (msg) {
+  ready(() => {
+    window.Shiny.addCustomMessageHandler("nb_clear_attachments", (msg) => {
       var host = document.getElementById(msg.input_id || "chat_attachments");
       if (!host) return;
       var field = host.querySelector('input[type="file"]') || host;
@@ -25,17 +25,15 @@
     function syncModelLabel() {
       var sel = modelSelect(), label = modelLabelNode();
       if (!sel || !label) return;
-      var hit = modelCatalog.find(function (i) { return i.key === sel.value; });
+      var hit = modelCatalog.find((i) => i.key === sel.value);
       label.textContent = hit ? hit.name : (sel.value || "选择模型");
     }
     function renderModelList(query) {
       var list = document.getElementById("model-list");
       if (!list) return;
       var q = (query || "").trim().toLowerCase();
-      var items = modelCatalog.filter(function (i) {
-        return !q || i.name.toLowerCase().includes(q)
-          || i.provider.toLowerCase().includes(q) || i.id.toLowerCase().includes(q);
-      });
+      var items = modelCatalog.filter((i) => !q || i.name.toLowerCase().includes(q)
+          || i.provider.toLowerCase().includes(q) || i.id.toLowerCase().includes(q));
       var sel = modelSelect();
       list.replaceChildren();
       if (!items.length) {
@@ -45,7 +43,7 @@
         list.append(empty);
         return;
       }
-      items.forEach(function (item) {
+      items.forEach((item) => {
         var row = document.createElement("button");
         row.type = "button";
         row.className = "model-item" + (sel && sel.value === item.key ? " is-active" : "");
@@ -57,7 +55,7 @@
         meta.className = "model-item-meta";
         meta.textContent = item.provider + " / " + item.id;
         row.append(name, meta);
-        row.addEventListener("click", function () {
+        row.addEventListener("click", () => {
           var target = modelSelect();
           if (target) {
             target.value = item.key;
@@ -89,7 +87,7 @@
       if (pop) pop.hidden = true;
       if (btn) btn.setAttribute("aria-expanded", "false");
     }
-    document.addEventListener("click", function (e) {
+    document.addEventListener("click", (e) => {
       if (e.target.closest("#model-picker-btn")) {
         var pop = document.getElementById("model-picker-pop");
         if (pop && pop.hidden) openModelPicker(); else closeModelPicker();
@@ -97,15 +95,15 @@
       }
       if (!e.target.closest(".model-picker")) closeModelPicker();
     });
-    document.addEventListener("input", function (e) {
+    document.addEventListener("input", (e) => {
       if (e.target.classList && e.target.classList.contains("model-search")) {
         renderModelList(e.target.value);
       }
     });
-    document.addEventListener("keydown", function (e) {
+    document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") closeModelPicker();
     });
-    window.Shiny.addCustomMessageHandler("nb_model_catalog", function (msg) {
+    window.Shiny.addCustomMessageHandler("nb_model_catalog", (msg) => {
       modelCatalog = msg.items || [];
       syncModelLabel();
       var pop = document.getElementById("model-picker-pop");
@@ -116,12 +114,14 @@
     });
     setInterval(syncModelLabel, 400);
 
-    window.Shiny.addCustomMessageHandler("nb_copy_text", function (msg) {
+    window.Shiny.addCustomMessageHandler("nb_copy_text", (msg) => {
       if (msg.text && navigator.clipboard) navigator.clipboard.writeText(msg.text);
     });
-    window.Shiny.addCustomMessageHandler("nb_compose_extra", function (msg) {
+    window.Shiny.addCustomMessageHandler("nb_compose_extra", (msg) => {
       var node = document.querySelector(".compose-context");
-      if (node) node.textContent = msg.context || "";
+      if (!node) return;
+      node.textContent = msg.context || "";
+      node.title = msg.detail || "";
     });
 
     // bslib 的 submit-textarea 提交在本环境不生效，这里自己接管发送。
@@ -137,7 +137,7 @@
     }
     window.nbSubmitDraft = submitDraft;
 
-    document.addEventListener("keydown", function (e) {
+    document.addEventListener("keydown", (e) => {
       if (e.target && e.target.id === "chat_draft" && e.key === "Enter"
           && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
@@ -145,7 +145,7 @@
       }
     }, true);
 
-    document.addEventListener("click", function (e) {
+    document.addEventListener("click", (e) => {
       if (e.target.closest && e.target.closest("#chat_compose_action")) {
         var btn = document.getElementById("chat_compose_action");
         if (btn && btn.dataset.generating === "1") return;
@@ -182,17 +182,17 @@
           window.Shiny.setInputValue("thread_rename", { sid: sid, value: value }, { priority: "event" });
         }
       }
-      field.addEventListener("keydown", function (event) {
+      field.addEventListener("keydown", (event) => {
         if (event.key === "Enter") { event.preventDefault(); finish(true); }
         else if (event.key === "Escape") { event.preventDefault(); finish(false); }
         event.stopPropagation();
       });
-      field.addEventListener("blur", function () { finish(true); });
-      field.addEventListener("click", function (event) { event.stopPropagation(); });
+      field.addEventListener("blur", () => { finish(true); });
+      field.addEventListener("click", (event) => { event.stopPropagation(); });
     }
     window.nbStartInlineRename = startInlineRename;
 
-    document.addEventListener("click", function (e) {
+    document.addEventListener("click", (e) => {
       var renameBtn = e.target.closest && e.target.closest(".thread-row-action-rename");
       if (renameBtn) {
         e.preventDefault();
@@ -201,4 +201,35 @@
       }
     }, true);
   });
+})();
+
+/* 复制与下载：工具卡、本轮写入行与导出共用；与上面的 ready 循环互不依赖。 */
+(() => {
+  function boot() {
+    if (!window.Shiny || typeof window.Shiny.addCustomMessageHandler !== "function") {
+      setTimeout(boot, 60);
+      return;
+    }
+    window.Shiny.addCustomMessageHandler("nb_download", (msg) => {
+      var blob = new Blob([msg.content || ""], { type: msg.mime || "text/plain" });
+      var url = URL.createObjectURL(blob);
+      var link = document.createElement("a");
+      link.href = url;
+      link.download = msg.name || "export.txt";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => { URL.revokeObjectURL(url); }, 1000);
+    });
+    document.addEventListener("click", (event) => {
+      var chip = event.target.closest && event.target.closest("[data-copy-text]");
+      if (!chip) return;
+      var text = chip.getAttribute("data-copy-text") || "";
+      if (!text) return;
+      if (navigator.clipboard) navigator.clipboard.writeText(text);
+      chip.classList.add("is-copied");
+      setTimeout(() => { chip.classList.remove("is-copied"); }, 900);
+    });
+  }
+  boot();
 })();

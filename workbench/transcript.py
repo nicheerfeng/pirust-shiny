@@ -6,9 +6,11 @@ hydrate / append / token / finalize / remove / switch。
 """
 
 import html
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from .agent import PROVIDER, RuntimePool
@@ -24,6 +26,9 @@ _CODE_LANG_ALIASES = {
     **dict(zip(("json", "jsonl", "yaml", "yml", "toml", "xml", "css", "sql", "csv", "tsv", "ini", "diff", "patch", "docker", "dockerfile"), ("JSON", "JSONL", "YAML", "YAML", "TOML", "XML", "CSS", "SQL", "CSV", "TSV", "INI", "Diff", "Patch", "Dockerfile", "Dockerfile"))),
     **{"c": "C", "cpp": "C++", "c++": "C++", "go": "Go", "java": "Java", "jsx": "JSX", "make": "Makefile", "makefile": "Makefile", "r": "R", "rb": "Ruby", "rs": "Rust", "ruby": "Ruby", "rust": "Rust", "ts": "TypeScript", "tsx": "TSX"},
 }
+_ANSI_RE = re.compile(chr(27) + r"\[[0-9;?]*[A-Za-z]")
+_WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "patch", "create_file", "str_replace"}
+_PATH_KEYS = ("path", "file_path", "filePath", "file", "target")
 _PROCESS_NOISE_LINES = {
     "item.command.outputDelta",
     "item.fileChange.outputDelta",
@@ -73,17 +78,20 @@ def text_entry(role: str, content: str, timestamp: str = "", turn_id: object | N
     return entry
 
 
-def process_step(kind: str, content: str, name: str = "") -> dict[str, str]:
+def process_step(kind: str, content: str, name: str = "",
+                 detail: dict[str, Any] | None = None) -> dict[str, Any]:
     # 功能：生成过程步骤，并过滤纯 SDK 事件名噪音。
     text = str(content or "").strip()
     if text in _PROCESS_NOISE_LINES:
         return {}
-    step = {
+    step: dict[str, Any] = {
         "kind": str(kind or "progress").strip() or "progress",
         "content": text,
     }
     if name:
         step["name"] = str(name)
+    if detail:
+        step["detail"] = detail
     return step
 
 
@@ -252,11 +260,111 @@ def _format_timestamp(timestamp: object) -> str:
 
 
 def _format_elapsed(seconds: float) -> str:
-    total = max(0, int(seconds))
+    total = max(0, _whole(seconds))
     minutes, rest = divmod(total, 60)
     if minutes:
         return f"{minutes}m {rest:02d}s"
     return f"{rest}s"
+
+
+def _num(value: object, default: float = 0.0) -> float:
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _whole(value: object) -> int:
+    return int(_num(value))
+
+
+def plain_text(value: object, limit: int = 6000) -> str:
+    """去掉终端的 ANSI 控制序列，只留可读文本。"""
+    return _ANSI_RE.sub("", str(value or ""))[:limit]
+
+
+def written_files(entries: list[dict[str, Any]]) -> list[str]:
+    """从本轮的 write/edit 工具调用里取写入路径（不扫正文）。"""
+    found: list[str] = []
+    for entry in entries:
+        if str(entry.get("kind") or "chat") != "process":
+            continue
+        for step in entry.get("steps") or []:
+            if str(step.get("kind") or "") != "tool":
+                continue
+            if str(step.get("name") or "").lower() not in _WRITE_TOOLS:
+                continue
+            detail = step.get("detail")
+            if not isinstance(detail, dict):
+                continue
+            args = detail.get("args")
+            if not isinstance(args, dict):
+                continue
+            for key in _PATH_KEYS:
+                value = args.get(key)
+                if isinstance(value, str) and value.strip():
+                    if value.strip() not in found:
+                        found.append(value.strip())
+                    break
+    return found
+
+
+def _render_tool_step(step: dict[str, Any]) -> str:
+    raw_detail = step.get("detail")
+    detail: dict[str, Any] = raw_detail if isinstance(raw_detail, dict) else {}
+    name = str(step.get("name") or "Tool")
+    status = str(detail.get("status") or "pending")
+    elapsed = detail.get("elapsed")
+    summary = plain_text(step.get("content") or "", 200).splitlines()
+    headline = summary[0] if summary else ""
+    args = detail.get("args")
+    args_text = ""
+    if isinstance(args, dict):
+        command = args.get("command") or args.get("cmd")
+        args_text = plain_text(command if isinstance(command, str) else
+                               json.dumps(args, ensure_ascii=False, indent=2), 4000)
+    elif isinstance(args, str):
+        args_text = plain_text(args, 4000)
+    result = plain_text(detail.get("result") or "", 8000)
+    status_label = {"done": "完成", "error": "失败", "pending": "执行中"}.get(status, status)
+    meta = []
+    if elapsed is not None:
+        meta.append(f"{_num(elapsed):.1f}s")
+    meta_html = f'<span class="nb-tool-elapsed">{" · ".join(meta)}</span>' if meta else ""
+    blocks = []
+    if args_text:
+        blocks.append(f'<pre class="nb-tool-args">{html.escape(args_text)}</pre>')
+    if result:
+        blocks.append(f'<pre class="nb-tool-output">{html.escape(result)}</pre>')
+    body = (
+        '<details class="nb-tool-more"><summary>参数与输出</summary>'
+        f'{"".join(blocks)}</details>'
+    ) if blocks else ""
+    return (
+        f'<div class="nb-tool nb-tool-{html.escape(status)}">'
+        '<div class="nb-tool-head">'
+        f'<span class="nb-tool-name">{html.escape(name)}</span>'
+        f'<span class="nb-tool-summary">{html.escape(headline)}</span>'
+        f'<span class="nb-tool-status is-{html.escape(status)}">{html.escape(status_label)}</span>'
+        f"{meta_html}"
+        "</div>"
+        f"{body}"
+        "</div>"
+    )
+
+
+def _render_written_files(files: list[str]) -> str:
+    if not files:
+        return ""
+    chips = "".join(
+        f'<button type="button" class="nb-written-chip" data-copy-text="{html.escape(path, quote=True)}"'
+        f' title="{html.escape(path, quote=True)}">{html.escape(Path(path).name or path)}</button>'
+        for path in files
+    )
+    return (
+        '<div class="nb-written"><span class="nb-written-label">本轮写入</span>'
+        f"{chips}</div>"
+    )
 
 
 def _render_process(entry: dict[str, Any]) -> str:
@@ -274,10 +382,14 @@ def _render_process(entry: dict[str, Any]) -> str:
     started_at = entry.get("started_at")
     ended_at = entry.get("settled_at") or entry.get("updated_at")
     state_cls = " is-live" if not settled else " is-settled"
-    time_attr = f' data-started-at="{float(started_at):.3f}"' if isinstance(started_at, (int, float)) else ""
+    time_attr = (f' data-started-at="{_num(started_at):.3f}"'
+                 if isinstance(started_at, (int, float)) else "")
     parts: list[str] = []
     for step in steps:
         step_kind = str(step.get("kind") or "progress")
+        if step_kind == "tool" and isinstance(step.get("detail"), dict):
+            parts.append(_render_tool_step(step))
+            continue
         label = {
             "thinking": "Thinking",
             "tool": str(step.get("name") or "Tool"),
@@ -342,14 +454,14 @@ def _turn_activity_meta(process_entries: list[dict[str, Any]]) -> tuple[bool, st
     for entry in process_entries:
         settled = settled and bool(entry.get("settled", True))
         if isinstance(entry.get("started_at"), (int, float)):
-            value = float(entry["started_at"])
+            value = _num(entry["started_at"])
             started_at = value if started_at is None else min(started_at, value)
         end_value = entry.get("settled_at") or entry.get("updated_at")
         if isinstance(end_value, (int, float)):
-            ended_at = float(end_value) if ended_at is None else max(ended_at, float(end_value))
+            ended_at = _num(end_value) if ended_at is None else max(ended_at, _num(end_value))
     elapsed = ""
     if isinstance(started_at, (int, float)) and isinstance(ended_at, (int, float)):
-        elapsed = _format_elapsed(float(ended_at) - float(started_at))
+        elapsed = _format_elapsed(_num(ended_at) - _num(started_at))
     return settled, elapsed
 
 
@@ -401,6 +513,7 @@ def _render_turn(turn_id: str, entries: list[dict[str, Any]]) -> str:
         hidden_html = "".join(_render_turn_timeline_entry(entry) for entry in hidden_entries)
         body += _render_turn_card(turn_id, process_entries, hidden_html, live=False)
         body += _render_chat(final_entry)
+        body += _render_written_files(written_files(entries))
     else:
         body_parts: list[str] = []
         event_parts: list[str] = []
@@ -559,9 +672,34 @@ class ChatRuntime:
         self.streamed_sessions.discard(sid)
         return entries_to_html([entries[-1]])
 
-    def append_process_event(self, sid: str, turn_id: object, kind: str, content: str, name: str = "") -> None:
+    def append_process_event(self, sid: str, turn_id: object, kind: str, content: str,
+                             name: str = "", detail: dict[str, Any] | None = None) -> None:
         entries = self.message_cache.setdefault(sid, [])
-        append_process_step(entries, turn_id, process_step(kind, content, name), open=True, settled=False)
+        append_process_step(entries, turn_id, process_step(kind, content, name, detail),
+                            open=True, settled=False)
+
+    def attach_tool_result(self, sid: str, turn_id: object, name: str, text: str,
+                           *, is_error: bool = False, elapsed: float | None = None) -> None:
+        """把工具的输出挂到本轮最近的同名工具步骤上。"""
+        entries = self.message_cache.setdefault(sid, [])
+        key = str(turn_id)
+        for entry in reversed(entries):
+            if entry.get("kind") != "process" or str(entry.get("turn_id") or "") != key:
+                continue
+            for step in reversed(entry.get("steps") or []):
+                detail = step.get("detail")
+                if step.get("kind") != "tool" or not isinstance(detail, dict):
+                    continue
+                if name and step.get("name") and step.get("name") != name:
+                    continue
+                if detail.get("result"):
+                    continue
+                detail["result"] = str(text or "")[:8000]
+                detail["status"] = "error" if is_error else "done"
+                if elapsed is not None:
+                    detail["elapsed"] = round(_num(elapsed), 2)
+                return
+            return
 
     def settle_process(self, sid: str, turn_id: object) -> None:
         # 功能：结束指定 turn 内所有过程段。

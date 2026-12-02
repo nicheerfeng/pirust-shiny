@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,8 +19,21 @@ from typing import Any
 
 from shiny import Inputs, Outputs, Session, reactive, ui
 
-from .agent import PirustService, PirustSettings, RuntimePool, native_thread_id, provider_sid
-from .config import binary_problem, project_paths, projects, public_catalog, recent, resolve_model
+from .agent import (
+    PirustService,
+    PirustSettings,
+    RuntimePool,
+    native_thread_id,
+    provider_sid,
+)
+from .config import (
+    binary_problem,
+    project_paths,
+    projects,
+    public_catalog,
+    recent,
+    resolve_model,
+)
 from .data import get as get_thread
 from .transcript import ChatRuntime, ThreadMeta
 
@@ -55,8 +69,14 @@ def meta_from_summary(item: Any) -> ThreadMeta:
 
 
 class Workbench:
-    def __init__(self, input: Inputs, output: Outputs, session: Session,
-                 defaults: Defaults, thinking_options: list[str]) -> None:
+    def __init__(
+        self,
+        input: Inputs,
+        output: Outputs,
+        session: Session,
+        defaults: Defaults,
+        thinking_options: list[str],
+    ) -> None:
         self.input = input
         self.output = output
         self.session = session
@@ -84,6 +104,14 @@ class Workbench:
         self.provider_mode = reactive.value("browse")  # browse | create | edit
         self.provider_pending = reactive.value("")
         self.sidebar_revision = reactive.value(0)
+        # 项目目录选择器（进程内浏览，不弹系统对话框）
+        self.picker_open = reactive.value(False)
+        self.picker_path = reactive.value("")
+        self.picker_parent = reactive.value("")
+        self.picker_dirs = reactive.value([])
+        self.picker_drives = reactive.value([])
+        self.picker_error = reactive.value("")
+        self.delete_pending = reactive.value("")
 
         self.control_values = {"model": defaults.model, "effort": defaults.thinking}
 
@@ -105,7 +133,9 @@ class Workbench:
     # ── 会话列表 ──────────────────────────────────────────────────────────────
 
     def refresh_threads(self) -> None:
-        items = PirustService.list_thread_summaries(limit=self.defaults.thread_list_limit)
+        items = PirustService.list_thread_summaries(
+            limit=self.defaults.thread_list_limit
+        )
         archived = PirustService.list_archived()
         metas = [meta_from_summary(i) for i in items]
         archived_metas = [meta_from_summary(i) for i in archived]
@@ -157,8 +187,16 @@ class Workbench:
 
     # ── 推送 ──────────────────────────────────────────────────────────────────
 
-    async def push_renderer(self, op: str, *, sid: str = "", html_block: str = "", token: str = "",
-                            turn_id: str = "", placeholder_text: str = "") -> None:
+    async def push_renderer(
+        self,
+        op: str,
+        *,
+        sid: str = "",
+        html_block: str = "",
+        token: str = "",
+        turn_id: str = "",
+        placeholder_text: str = "",
+    ) -> None:
         await self.session.send_custom_message(
             "nb_chat_renderer",
             {
@@ -175,8 +213,12 @@ class Workbench:
 
     async def push_model_catalog(self) -> None:
         items = [
-            {"key": f'{i["provider"]}/{i["id"]}', "name": i["name"],
-             "provider": i["provider"], "id": i["id"]}
+            {
+                "key": f"{i['provider']}/{i['id']}",
+                "name": i["name"],
+                "provider": i["provider"],
+                "id": i["id"],
+            }
             for i in public_catalog()
         ]
         await self.session.send_custom_message("nb_model_catalog", {"items": items})
@@ -206,12 +248,15 @@ class Workbench:
                 snapshot = None
             if snapshot:
                 used = _int(snapshot.get("used")) or _int(
-                    (snapshot.get("last") or {}).get("totalTokens"))
+                    (snapshot.get("last") or {}).get("totalTokens")
+                )
                 context = _int(snapshot.get("context"))
                 if context > 0 and used > 0:
                     ratio = used / context * 100
                     label = "<1%" if ratio < 1 else f"{min(100, round(ratio))}%"
-        await self.session.send_custom_message("nb_chat_compose_extra", {"context": label})
+        await self.session.send_custom_message(
+            "nb_chat_compose_extra", {"context": label}
+        )
 
     # ── 会话切换 ──────────────────────────────────────────────────────────────
 
@@ -233,12 +278,16 @@ class Workbench:
                 if row.model:
                     ui.update_select("model", selected=row.model, session=self.session)
                 if row.thinking:
-                    ui.update_select("effort", selected=row.thinking, session=self.session)
+                    ui.update_select(
+                        "effort", selected=row.thinking, session=self.session
+                    )
         await self.push_compose_state()
         self.touch_sidebar()
         if sid in self.runtime.loaded_sessions:
             # 渲染器需要先见到分区再切换，否则 switch 会被忽略
-            await self.push_renderer("hydrate", sid=sid, html_block=self.runtime.session_html(sid))
+            await self.push_renderer(
+                "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
+            )
             await self.push_renderer("switch", sid=sid)
             return
         self.runtime.mark_loading(sid)
@@ -266,8 +315,11 @@ class Workbench:
     async def create_thread(self, target_cwd: str | None = None) -> str:
         sid = f"draft:{uuid.uuid4().hex[:10]}"
         title = "新会话"
-        cwd = target_cwd or self.read(self.project_cwd) or (
-            project_paths() or [str(self.defaults.cwd)])[0]
+        cwd = (
+            target_cwd
+            or self.read(self.project_cwd)
+            or (project_paths() or [str(self.defaults.cwd)])[0]
+        )
         if target_cwd:
             self.project_cwd.set(target_cwd)
         meta = ThreadMeta(sid, title, cwd=cwd, source="draft", provider="pi-rust")
@@ -281,7 +333,9 @@ class Workbench:
             ui.update_select("model", selected=resolve_model(""), session=self.session)
             recent_thinking = recent()["thinking"]
             if recent_thinking and recent_thinking in self.thinking_options:
-                ui.update_select("effort", selected=recent_thinking, session=self.session)
+                ui.update_select(
+                    "effort", selected=recent_thinking, session=self.session
+                )
         await self.push_renderer("hydrate", sid=sid, html_block="")
         await self.push_renderer("switch", sid=sid)
         await self.push_compose_state()
@@ -299,7 +353,9 @@ class Workbench:
         meta = self.runtime.thread_meta.get(sid)
         self.runtime.migrate_session(sid, real)
         title = meta.title if meta else "新会话"
-        self.runtime.set_meta(ThreadMeta(real, title, cwd=self.read(self.project_cwd), provider="pi-rust"))
+        self.runtime.set_meta(
+            ThreadMeta(real, title, cwd=self.read(self.project_cwd), provider="pi-rust")
+        )
         self.active_sid.set(real)
         self.active_title.set(title)
         self.runtime.unmark_loading(sid)
@@ -324,8 +380,13 @@ class Workbench:
         if self.runtime.thread_title(sid) in {"新会话", "New thread"}:
             title = " ".join(text.split())[:48] or "附件会话"
             meta = self.runtime.thread_meta.get(sid) or ThreadMeta(
-                sid, title, cwd=self.read(self.project_cwd), provider="pi-rust")
-            self.runtime.set_meta(ThreadMeta(sid, title, cwd=meta.cwd, source="pi-rust", provider="pi-rust"))
+                sid, title, cwd=self.read(self.project_cwd), provider="pi-rust"
+            )
+            self.runtime.set_meta(
+                ThreadMeta(
+                    sid, title, cwd=meta.cwd, source="pi-rust", provider="pi-rust"
+                )
+            )
             self.active_title.set(title)
             service = self.pool.get(sid)
             if service is not None:
@@ -337,7 +398,9 @@ class Workbench:
         task = asyncio.create_task(self.run_turn(sid, text, turn_id, attachments))
         self.runtime.task_cache[sid] = task
 
-    async def run_turn(self, sid: str, text: str, turn_id: str, attachments: list[dict]) -> None:
+    async def run_turn(
+        self, sid: str, text: str, turn_id: str, attachments: list[dict]
+    ) -> None:
         service = self.service(sid)
         finalized = False
 
@@ -348,18 +411,46 @@ class Workbench:
             self.touch_sidebar()
 
         try:
-            self.runtime.append_process_event(sid, turn_id, "progress", "pi-rust 回合开始", "pi-rust")
-            await self.push_renderer("hydrate", sid=sid, html_block=self.runtime.session_html(sid))
+            self.runtime.append_process_event(
+                sid, turn_id, "progress", "pi-rust 回合开始", "pi-rust"
+            )
+            await self.push_renderer(
+                "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
+            )
             image_paths = [a["path"] for a in attachments if a.get("kind") == "image"]
             file_paths = [a["path"] for a in attachments if a.get("kind") != "image"]
             prompt = text
             if file_paths:
-                prompt += "\n\n本轮上传的文件（按需读取）：\n" + "\n".join(f"- {p}" for p in file_paths)
+                prompt += "\n\n本轮上传的文件（按需读取）：\n" + "\n".join(
+                    f"- {p}" for p in file_paths
+                )
             answer_parts: list[str] = []
+            tool_started: dict[str, float] = {}
             async for kind, item in service.stream_turn_items(prompt, image_paths):
                 current_sid = service.settings.thread_id or sid
                 if sid.startswith("draft:") and current_sid != sid:
                     current_sid = sid
+                if kind == "tool":
+                    payload = item if isinstance(item, dict) else {}
+                    name = str(payload.get("name") or "工具")
+                    if str(payload.get("phase") or "") == "start":
+                        tool_started[name] = time.monotonic()
+                        self.runtime.append_process_event(
+                            current_sid, turn_id, "tool", str(payload.get("line") or ""),
+                            name, {"args": payload.get("args"), "status": "pending"},
+                        )
+                    else:
+                        started = tool_started.pop(name, None)
+                        elapsed = time.monotonic() - started if started else None
+                        self.runtime.attach_tool_result(
+                            current_sid, turn_id, name, str(payload.get("result") or ""),
+                            is_error=bool(payload.get("isError")), elapsed=elapsed,
+                        )
+                    await self.push_renderer(
+                        "hydrate", sid=current_sid,
+                        html_block=self.runtime.session_html(current_sid),
+                    )
+                    continue
                 if kind == "event":
                     event = item if isinstance(item, dict) else {"line": str(item)}
                     line = str(event.get("line") or "").strip()
@@ -368,23 +459,33 @@ class Workbench:
                         await finish(current_sid)
                         continue
                     if line:
-                        self.runtime.append_process_event(current_sid, turn_id, event_kind, line, "pi-rust")
+                        self.runtime.append_process_event(
+                            current_sid, turn_id, event_kind, line, "pi-rust"
+                        )
                         await self.push_renderer(
-                            "hydrate", sid=current_sid,
-                            html_block=self.runtime.session_html(current_sid))
+                            "hydrate",
+                            sid=current_sid,
+                            html_block=self.runtime.session_html(current_sid),
+                        )
                     continue
                 if kind == "delta":
                     token = str(item or "")
                     if token:
                         answer_parts.append(token)
                         self.runtime.append_assistant_token(current_sid, token, turn_id)
-                        await self.push_renderer("token", sid=current_sid, token=token, turn_id=turn_id)
+                        await self.push_renderer(
+                            "token", sid=current_sid, token=token, turn_id=turn_id
+                        )
                     continue
                 if kind == "final":
                     content = str(item or "")
                     if content:
-                        final_html = self.runtime.finalize_assistant(current_sid, content, turn_id)
-                        await self.push_renderer("finalize", sid=current_sid, html_block=final_html)
+                        final_html = self.runtime.finalize_assistant(
+                            current_sid, content, turn_id
+                        )
+                        await self.push_renderer(
+                            "finalize", sid=current_sid, html_block=final_html
+                        )
                         finalized = True
                         await finish(current_sid)
                     continue
@@ -394,20 +495,24 @@ class Workbench:
                 final_html = self.runtime.finalize_assistant(sid, answer, turn_id)
                 await self.push_renderer("finalize", sid=sid, html_block=final_html)
             await finish(sid)
-            await self.push_renderer("hydrate", sid=sid, html_block=self.runtime.session_html(sid))
+            await self.push_renderer(
+                "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
+            )
             if not sid.startswith("draft:"):
                 self.refresh_threads()
                 self.touch_sidebar()
             self.list_status.set(f"已完成：{self.runtime.thread_title(sid)}")
-        except asyncio.CancelledError:
-            # 用户点了停止或页面关闭：先把界面收尾，再把取消传上去
-            await self._settle_stop(sid, turn_id)
-            raise
         except Exception as exc:  # 运行器抛出的种类很多，统一转成回合失败提示
-            final_html = self.runtime.finalize_assistant(sid, f"回合失败：{exc}", turn_id)
+            final_html = self.runtime.finalize_assistant(
+                sid, f"回合失败：{exc}", turn_id
+            )
             await self.push_renderer("finalize", sid=sid, html_block=final_html)
             self.list_status.set(f"回合失败：{exc}")
         finally:
+            # 用户点了停止或页面关闭时会走到这里：先把界面收尾再退出
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                await self._settle_stop(sid, turn_id)
             await finish(sid)
 
     async def _settle_stop(self, sid: str, turn_id: str) -> None:

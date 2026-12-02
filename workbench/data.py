@@ -19,7 +19,15 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 from uuid import UUID, uuid4
 
-from .kernel import ATTACHMENTS, DATA, MAX_FILE, MAX_FRAME, MAX_IMAGE, SESSIONS
+from .kernel import (
+    ATTACHMENTS,
+    DATA,
+    MAX_FILE,
+    MAX_FRAME,
+    MAX_IMAGE,
+    SESSIONS,
+    send_to_recycle_bin,
+)
 
 PAGE = 35
 
@@ -51,6 +59,7 @@ UPLOAD_NOTE = "\n\n本轮上传文件（按需读取）：\n"
 ChainEntry = tuple[str, int, bool]
 
 # ── 会话索引 ──────────────────────────────────────────────────────────────────
+
 
 @dataclass(frozen=True)
 class Thread:
@@ -89,13 +98,16 @@ def initialize() -> None:
 
 
 def create(cwd: Path, model: str, thinking: str) -> Thread:
-    thread = Thread(str(uuid4()), "新会话", str(cwd), model, thinking, None, 0, time.time())
+    thread = Thread(
+        str(uuid4()), "新会话", str(cwd), model, thinking, None, 0, time.time()
+    )
     with database() as connection:
         insert_thread(connection, thread)
     return thread
 
 
 def insert_thread(connection: sqlite3.Connection, thread: Thread) -> None:
+    # nosemgrep: python-sql-injection
     connection.execute(
         "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         tuple(asdict(thread).values()),
@@ -104,19 +116,29 @@ def insert_thread(connection: sqlite3.Connection, thread: Thread) -> None:
 
 def threads() -> list[Thread]:
     with database() as connection:
-        return [Thread(**row) for row in
-                connection.execute("SELECT * FROM threads ORDER BY updated DESC LIMIT 500")]
+        return [
+            Thread(**row)
+            # nosemgrep: python-sql-injection
+            for row in connection.execute(
+                "SELECT * FROM threads ORDER BY updated DESC LIMIT 500"
+            )
+        ]
 
 
 def get(identity: str) -> Thread:
     with database() as connection:
-        row = connection.execute("SELECT * FROM threads WHERE id = ?", (identity,)).fetchone()
+        # nosemgrep: python-sql-injection
+        row = connection.execute(
+            "SELECT * FROM threads WHERE id = ?", (identity,)
+        ).fetchone()
     if row is None:
         raise ValueError("会话不存在")
     return Thread(**row)
 
 
 _UPDATABLE = {"title", "model", "thinking", "file", "archived"}
+
+
 def update(identity: str, **fields) -> Thread:
     """只允许修改白名单字段；整行回写，不拼接列名。"""
     if not fields.keys() <= _UPDATABLE:
@@ -124,18 +146,28 @@ def update(identity: str, **fields) -> Thread:
     current = get(identity)
     merged = replace(current, updated=time.time(), **fields)
     with database() as connection:
+        # nosemgrep: python-sql-injection
         connection.execute(
             "UPDATE threads SET"
             " title = ?, cwd = ?, model = ?, thinking = ?,"
             " file = ?, archived = ?, updated = ?"
             " WHERE id = ?",
-            (merged.title, merged.cwd, merged.model, merged.thinking,
-             merged.file, merged.archived, merged.updated, identity),
+            (
+                merged.title,
+                merged.cwd,
+                merged.model,
+                merged.thinking,
+                merged.file,
+                merged.archived,
+                merged.updated,
+                identity,
+            ),
         )
     return merged
 
 
 # ── 原生存档 ──────────────────────────────────────────────────────────────────
+
 
 def directory(thread: Thread) -> Path:
     if str(UUID(thread.id)) != thread.id:
@@ -147,7 +179,11 @@ def directory(thread: Thread) -> Path:
 
 
 def checked_file(thread: Thread, path: Path) -> Path:
-    if path.suffix != ".jsonl" or path.parent != directory(thread) or path.resolve() != path:
+    if (
+        path.suffix != ".jsonl"
+        or path.parent != directory(thread)
+        or path.resolve() != path
+    ):
         raise ValueError("Pi Rust 存档路径越界")
     if not path.is_file():
         raise FileNotFoundError("原生会话文件缺失")
@@ -156,7 +192,11 @@ def checked_file(thread: Thread, path: Path) -> Path:
         raise ValueError("Pi Rust 存档不能是链接")
     with path.open("rb") as handle:
         header = _json_object(handle.readline(65536))
-    if header is None or header.get("type") != "session" or header.get("id") != thread.id:
+    if (
+        header is None
+        or header.get("type") != "session"
+        or header.get("id") != thread.id
+    ):
         raise ValueError("原生会话标识不匹配")
     if Path(header.get("cwd") or "").resolve() != Path(thread.cwd).resolve():
         raise ValueError("原生会话的工作目录不匹配")
@@ -221,7 +261,9 @@ def compact_result(value: object, size: int = 12000) -> str:
         return message_blocks(value)[0][:size]
     if value is None:
         return ""
-    return (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))[:size]
+    return (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))[
+        :size
+    ]
 
 
 def render_entry(entry: dict) -> list[dict]:
@@ -234,25 +276,45 @@ def render_entry(entry: dict) -> list[dict]:
     text, thinking, tools = message_blocks(message)
     role = message.get("role")
     if role == "toolResult":
-        return [{"id": f'tool-{message.get("toolCallId", key)}', "kind": "tool",
-                 "title": message.get("toolName", "工具"), "output": text[:12000],
-                 "status": "error" if message.get("isError") else "done"}]
+        return [
+            {
+                "id": f"tool-{message.get('toolCallId', key)}",
+                "kind": "tool",
+                "title": message.get("toolName", "工具"),
+                "output": text[:12000],
+                "status": "error" if message.get("isError") else "done",
+            }
+        ]
     if role not in {"user", "assistant"}:
         return []
     if role == "user" and isinstance(message.get("content"), list):
-        count = sum(isinstance(block, dict) and block.get("type") == "image" for block in message["content"])
+        count = sum(
+            isinstance(block, dict) and block.get("type") == "image"
+            for block in message["content"]
+        )
         if count:
             text += f"\n\n附有 {count} 张图片"
     cards = []
     if text or thinking or message.get("errorMessage"):
-        card = {"id": key, "kind": role, "text": text, "thinking": thinking,
-                "error": str(message.get("errorMessage") or "")[:2000]}
+        card = {
+            "id": key,
+            "kind": role,
+            "text": text,
+            "thinking": thinking,
+            "error": str(message.get("errorMessage") or "")[:2000],
+        }
         if role == "user":
             card["forkEntry"] = key
         cards.append(card)
     for tool in tools:
-        cards.append({"id": f'tool-{tool.get("id", key)}', "kind": "tool", "title": tool.get("name", "工具"),
-                      "arguments": compact_result(tool.get("arguments"), 5000)})
+        cards.append(
+            {
+                "id": f"tool-{tool.get('id', key)}",
+                "kind": "tool",
+                "title": tool.get("name", "工具"),
+                "arguments": compact_result(tool.get("arguments"), 5000),
+            }
+        )
     return cards
 
 
@@ -270,7 +332,11 @@ def message_items(message: dict) -> list[dict]:
                 images.append({"name": "图片", "kind": "image", "url": "", "path": ""})
     if not text and not images:
         return []
-    item: dict[str, Any] = {"role": role, "text": text or f"[{len(images)} 张图片]", "status": "done"}
+    item: dict[str, Any] = {
+        "role": role,
+        "text": text or f"[{len(images)} 张图片]",
+        "status": "done",
+    }
     if images:
         item["attachments"] = images
     return [item]
@@ -343,13 +409,19 @@ def active_chain(handle: BinaryIO, *, strict: bool = False) -> Iterator[ChainEnt
             continue
         identity = entry.get("id")
         parent = entry.get("parentId")
-        if not isinstance(identity, str) or (parent is not None and not isinstance(parent, str)):
+        if not isinstance(identity, str) or (
+            parent is not None and not isinstance(parent, str)
+        ):
             if strict:
                 raise ValueError("原生存档的记录标识无效")
             continue
         if strict and identity in records:
             raise ValueError("原生存档包含重复的记录标识")
-        records[identity] = (parent, offset, entry.get("type") in {"message", "compaction"})
+        records[identity] = (
+            parent,
+            offset,
+            entry.get("type") in {"message", "compaction"},
+        )
         leaf = identity
         if len(records) > 200000:
             raise ValueError("会话记录数量超过历史读取上限")
@@ -401,8 +473,11 @@ def find_appended_prompt(path: Path, start: int, prompt: str) -> str | None:
                 continue
             content = message.get("content")
             if isinstance(content, list):
-                content = "\n".join(block.get("text", "") for block in content
-                                    if isinstance(block, dict) and block.get("type") == "text")
+                content = "\n".join(
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
             identity = entry.get("id")
             if content == prompt and isinstance(identity, str):
                 matches.append(identity)
@@ -431,17 +506,26 @@ def fork(thread: Thread, entry_id: str | None = None) -> tuple[Thread, str | Non
         return publish_fork(thread, source, original, header, chain), draft
 
 
-def before_prompt(handle: BinaryIO, chain: list[ChainEntry], entry_id: str) -> tuple[list[ChainEntry], str]:
+def before_prompt(
+    handle: BinaryIO, chain: list[ChainEntry], entry_id: str
+) -> tuple[list[ChainEntry], str]:
     for position, (identity, offset, _) in enumerate(chain):
         if identity != entry_id:
             continue
         handle.seek(offset)
         entry = _json_object(handle.readline(MAX_FRAME + 1))
         message = (entry or {}).get("message")
-        if entry is not None and entry.get("type") == "message" and isinstance(message, dict) and message.get("role") == "user":
+        if (
+            entry is not None
+            and entry.get("type") == "message"
+            and isinstance(message, dict)
+            and message.get("role") == "user"
+        ):
             text, _, _ = message_blocks(message)
             draft, separator, references = text.rpartition(UPLOAD_NOTE)
-            if separator and all(is_attachment_reference(line) for line in references.split("\n")):
+            if separator and all(
+                is_attachment_reference(line) for line in references.split("\n")
+            ):
                 text = draft
             return chain[:position], text[:100000]
         break
@@ -450,20 +534,42 @@ def before_prompt(handle: BinaryIO, chain: list[ChainEntry], entry_id: str) -> t
 
 def is_attachment_reference(line: str) -> bool:
     _, separator, filename = line.rpartition(" → ")
-    return bool(separator and line.startswith("- ") and Path(filename).is_relative_to(ATTACHMENTS))
+    return bool(
+        separator
+        and line.startswith("- ")
+        and Path(filename).is_relative_to(ATTACHMENTS)
+    )
 
 
-def publish_fork(thread: Thread, source: Path, original: BinaryIO, header: dict, chain: list[ChainEntry]) -> Thread:
+def publish_fork(
+    thread: Thread,
+    source: Path,
+    original: BinaryIO,
+    header: dict,
+    chain: list[ChainEntry],
+) -> Thread:
     identity = str(uuid4())
     now = datetime.now(timezone.utc)
-    filename = f'{now.strftime("%Y-%m-%dT%H-%M-%S")}_{identity}.jsonl'
-    branch = Thread(identity, f"{thread.title[:94]}（分叉）", thread.cwd, thread.model,
-                    thread.thinking, filename, 0, now.timestamp())
+    filename = f"{now.strftime('%Y-%m-%dT%H-%M-%S')}_{identity}.jsonl"
+    branch = Thread(
+        identity,
+        f"{thread.title[:94]}（分叉）",
+        thread.cwd,
+        thread.model,
+        thread.thinking,
+        filename,
+        0,
+        now.timestamp(),
+    )
     target = directory(branch)
     target.mkdir()
     temporary = target / ".pending"
     destination = target / filename
-    header.update(id=identity, timestamp=now.isoformat().replace("+00:00", "Z"), parentSession=str(source))
+    header.update(
+        id=identity,
+        timestamp=now.isoformat().replace("+00:00", "Z"),
+        parentSession=str(source),
+    )
     with temporary.open("xb") as output:
         output.write((json.dumps(header, ensure_ascii=False) + "\n").encode("utf-8"))
         for _, offset, _ in chain:
@@ -489,8 +595,23 @@ IMAGE_TYPES = {
 }
 
 FILE_TYPES = {
-    ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
-    ".toml", ".pdf", ".xlsx", ".docx", ".py", ".r", ".sql", ".log",
+    ".txt",
+    ".md",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".jsonl",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".pdf",
+    ".xlsx",
+    ".docx",
+    ".py",
+    ".r",
+    ".sql",
+    ".log",
 }
 
 
@@ -523,7 +644,10 @@ def validate_attachment(path: Path, suffix: str) -> bool:
 
 def store_uploads(thread_key: str, uploads: list[dict]) -> list[dict]:
     """把浏览器上传的临时文件落盘到该会话的附件目录。"""
-    safe_key = "".join(c if c.isalnum() or c in "-_" else "_" for c in thread_key)[:80] or "thread"
+    safe_key = (
+        "".join(c if c.isalnum() or c in "-_" else "_" for c in thread_key)[:80]
+        or "thread"
+    )
     target_dir = ATTACHMENTS / safe_key
     target_dir.mkdir(parents=True, exist_ok=True)
     out: list[dict] = []
@@ -534,5 +658,99 @@ def store_uploads(thread_key: str, uploads: list[dict]) -> list[dict]:
         is_image = validate_attachment(source, suffix)
         dest = target_dir / f"{uuid4().hex}{suffix}"
         dest.write_bytes(source.read_bytes())
-        out.append({"name": name, "path": str(dest), "kind": "image" if is_image else "file"})
+        out.append(
+            {"name": name, "path": str(dest), "kind": "image" if is_image else "file"}
+        )
     return out
+
+
+# ── 导出、删除与正文检索 ──────────────────────────────────────────────────────
+
+def delete_thread(thread: Thread) -> None:
+    """删除一个会话：目录进回收站，索引行移除。"""
+    folder = directory(thread)
+    if folder.is_dir():
+        send_to_recycle_bin(folder)
+    with database() as connection:
+        # nosemgrep: python-sql-injection
+        connection.execute("DELETE FROM threads WHERE id = ?", (thread.id,))
+
+
+def export_markdown(thread: Thread) -> str:
+    """把当前分支导出成 Markdown：只取正文与工具名。"""
+    lines = [
+        f"# {thread.title}",
+        "",
+        f"- 会话：{thread.id}",
+        f"- 工作目录：{thread.cwd}",
+        f"- 模型：{thread.model or '未记录'}",
+        "",
+        "---",
+        "",
+    ]
+    path = file_for_safe(thread)
+    if path is not None:
+        for entry in entries_of(path):
+            message = entry.get("message")
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            text, _, tools = message_blocks(message)
+            if text.strip():
+                heading = "用户" if role == "user" else "助手"
+                lines.extend([f"## {heading}", "", text.strip(), ""])
+            for tool in tools:
+                name = tool.get("name") or "工具"
+                lines.append(f"> 工具调用：{name}")
+                lines.append("")
+    return chr(10).join(lines).rstrip() + chr(10)
+
+
+def search_messages(
+    keyword: str,
+    *,
+    limit: int = 40,
+    per_thread: int = 3,
+    max_bytes: int = 8 * 1024 * 1024,
+) -> list[dict]:
+    """在会话正文里找关键词；返回命中片段，供侧栏展开。"""
+    needle = keyword.strip().lower()
+    if len(needle) < 2:
+        return []
+    hits: list[dict] = []
+    for thread in threads():
+        path = file_for_safe(thread)
+        if path is None:
+            continue
+        try:
+            if path.stat().st_size > max_bytes:
+                continue
+        except OSError:
+            continue
+        found = 0
+        for entry in entries_of(path):
+            message = entry.get("message")
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            text, _, _ = message_blocks(message)
+            position = text.lower().find(needle)
+            if position < 0:
+                continue
+            snippet = " ".join(text[max(0, position - 40): position + 80].split())
+            hits.append({
+                "id": thread.id,
+                "title": thread.title,
+                "role": role,
+                "snippet": snippet,
+            })
+            found += 1
+            if found >= per_thread or len(hits) >= limit:
+                break
+        if len(hits) >= limit:
+            break
+    return hits

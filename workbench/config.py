@@ -82,22 +82,26 @@ def discover_runners() -> list[dict]:
             if not binary.is_file():
                 binary = entry / "pi"
             if binary.is_file():
-                found.append({
-                    "id": entry.name,
-                    "target": entry.name,
-                    "label": entry.name,
-                    "path": binary,
-                    "matches_host": discovers_on_host(entry.name),
-                })
+                found.append(
+                    {
+                        "id": entry.name,
+                        "target": entry.name,
+                        "label": entry.name,
+                        "path": binary,
+                        "matches_host": discovers_on_host(entry.name),
+                    }
+                )
         elif entry.is_file() and entry.name in {"pi", "pi.exe"}:
             target = PLATFORM_TARGET or "flat"
-            found.append({
-                "id": target,
-                "target": target,
-                "label": f"{target}（bin 根目录）",
-                "path": entry,
-                "matches_host": True,
-            })
+            found.append(
+                {
+                    "id": target,
+                    "target": target,
+                    "label": f"{target}（bin 根目录）",
+                    "path": entry,
+                    "matches_host": True,
+                }
+            )
     return found
 
 
@@ -162,10 +166,14 @@ def binary_problem() -> str | None:
     if chosen and not path.is_file():
         return f"选择的运行器不存在：{path}"
     if chosen:
-        target = next((r["target"] for r in discover_runners() if r["id"] == chosen), chosen)
+        target = next(
+            (r["target"] for r in discover_runners() if r["id"] == chosen), chosen
+        )
         if not discovers_on_host(target):
-            return (f"已选择 {target} 运行器，但它不能在 {platform.system()} 上运行；"
-                    f"请切换到本机平台或在对应系统上使用")
+            return (
+                f"已选择 {target} 运行器，但它不能在 {platform.system()} 上运行；"
+                f"请切换到本机平台或在对应系统上使用"
+            )
     if PLATFORM_TARGET is None and not chosen:
         return f"当前平台（{platform.system()} {platform.machine()}）没有对应的 pi-rust 发行包"
     if not path.is_file():
@@ -182,8 +190,15 @@ def describe_platform() -> str:
 # ── 模型服务商 ────────────────────────────────────────────────────────────────
 
 MODEL_FIELDS = {
-    "id", "name", "input", "reasoning", "contextWindow", "maxTokens",
-    "cost", "compat", "thinkingLevelMap",
+    "id",
+    "name",
+    "input",
+    "reasoning",
+    "contextWindow",
+    "maxTokens",
+    "cost",
+    "compat",
+    "thinkingLevelMap",
 }
 
 
@@ -193,17 +208,33 @@ def normalize_provider(value: dict, key: str = "") -> dict:
         raise ValueError("不支持该模型协议")
     address = str(value.get("baseUrl", "")).strip()
     parsed = urlsplit(address)
-    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
-            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError("请输入不含凭据、查询参数或片段的服务地址")
     raw_models = value.get("models")
     if not isinstance(raw_models, list) or not raw_models or len(raw_models) > 200:
         raise ValueError("每个服务商应配置 1 至 200 个模型")
     models = []
     for item in raw_models:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not item["id"].strip()
+        ):
             raise ValueError("模型必须包含标识")
-        models.append({name: deepcopy(field) for name, field in item.items() if name in MODEL_FIELDS})
+        models.append(
+            {
+                name: deepcopy(field)
+                for name, field in item.items()
+                if name in MODEL_FIELDS
+            }
+        )
     if len({item["id"] for item in models}) != len(models):
         raise ValueError("同个服务商的模型标识不可重复")
     config = {"api": api, "baseUrl": address, "models": models}
@@ -230,9 +261,14 @@ def _as_int(value: object) -> int:
 
 def public_catalog() -> list[dict]:
     return [
-        {"provider": provider, "id": model["id"], "name": model.get("name") or model["id"],
-         "vision": "image" in (model.get("input") or []), "reasoning": bool(model.get("reasoning")),
-         "contextWindow": _as_int(model.get("contextWindow"))}
+        {
+            "provider": provider,
+            "id": model["id"],
+            "name": model.get("name") or model["id"],
+            "vision": "image" in (model.get("input") or []),
+            "reasoning": bool(model.get("reasoning")),
+            "contextWindow": _as_int(model.get("contextWindow")),
+        }
         for provider, config in providers().items()
         for model in config.get("models", [])
     ]
@@ -240,16 +276,26 @@ def public_catalog() -> list[dict]:
 
 def catalog_options() -> dict[str, str]:
     """下拉用的「服务商/模型 → 显示名」。"""
-    return {f'{i["provider"]}/{i["id"]}': f'{i["name"]} · {i["provider"]}' for i in public_catalog()}
+    return {
+        f"{i['provider']}/{i['id']}": f"{i['name']} · {i['provider']}"
+        for i in public_catalog()
+    }
 
 
 def save_provider(name: str, value: dict, new_key: str) -> None:
-    if (not name or len(name) > 100
-            or not all(char.isascii() and (char.isalnum() or char in "-_ .") for char in name)
-            or " " in name):
+    if (
+        not name
+        or len(name) > 100
+        or not all(
+            char.isascii() and (char.isalnum() or char in "-_ .") for char in name
+        )
+        or " " in name
+    ):
         raise ValueError("服务商标识仅支持英文字母、数字、点、下划线和短横线")
     target = providers()
-    target[name] = normalize_provider(value, new_key or target.get(name, {}).get("apiKey", ""))
+    target[name] = normalize_provider(
+        value, new_key or target.get(name, {}).get("apiKey", "")
+    )
     save_object(MODELS, {"providers": target})
 
 
@@ -272,7 +318,9 @@ def import_local_models(source: Path, *, include_keys: bool = False) -> tuple[in
             continue
         key = value.get("apiKey", "") if include_keys else ""
         try:
-            target[name] = normalize_provider(value, key if isinstance(key, str) and not key.startswith("!") else "")
+            target[name] = normalize_provider(
+                value, key if isinstance(key, str) and not key.startswith("!") else ""
+            )
         except ValueError:
             skipped += 1
         else:
@@ -284,8 +332,13 @@ def import_local_models(source: Path, *, include_keys: bool = False) -> tuple[in
 
 def secret_values() -> tuple[str, ...]:
     try:
-        return tuple(key for cfg in providers().values() if isinstance(cfg, dict)
-                     and isinstance(key := cfg.get("apiKey"), str) and len(key) >= 8)
+        return tuple(
+            key
+            for cfg in providers().values()
+            if isinstance(cfg, dict)
+            and isinstance(key := cfg.get("apiKey"), str)
+            and len(key) >= 8
+        )
     except (OSError, ValueError):
         return ()
 
@@ -297,6 +350,7 @@ def scrub(text: str, secrets: tuple[str, ...] | None = None) -> str:
 
 
 # ── 偏好：默认目录与最近使用 ─────────────────────────────────────────────────
+
 
 def defaults() -> dict:
     """保留 cwd 读取；model/thinking 不再作为用户可配置项。"""
@@ -341,13 +395,13 @@ def remember(model: str, thinking: str) -> None:
 def first_model() -> str:
     """配置里的第一个模型，用作兜底。"""
     for item in public_catalog():
-        return f'{item["provider"]}/{item["id"]}'
+        return f"{item['provider']}/{item['id']}"
     return ""
 
 
 def resolve_model(candidate: str) -> str:
     """按「给定值 → 最近使用 → 第一个」的顺序挑一个可用模型。"""
-    available = {f'{item["provider"]}/{item["id"]}' for item in public_catalog()}
+    available = {f"{item['provider']}/{item['id']}" for item in public_catalog()}
     if candidate and candidate in available:
         return candidate
     latest = recent()["model"]
@@ -368,6 +422,7 @@ def resolve_thinking(candidate: str, levels: list[str]) -> str:
 
 # ── 项目列表 ──────────────────────────────────────────────────────────────────
 
+
 def projects() -> list[dict]:
     """已挂载的项目列表；旧版只有单个 cwd 时自动迁移成第一条项目。"""
     data = read_object(DEFAULTS)
@@ -380,10 +435,12 @@ def projects() -> list[dict]:
             path = str(entry.get("path") or "").strip()
             if not path:
                 continue
-            items.append({
-                "path": path,
-                "name": str(entry.get("name") or Path(path).name or path),
-            })
+            items.append(
+                {
+                    "path": path,
+                    "name": str(entry.get("name") or Path(path).name or path),
+                }
+            )
     if not items:
         legacy = str(data.get("cwd") or "").strip()
         if legacy:
@@ -406,7 +463,10 @@ def add_project(raw_path: str, name: str = "") -> dict:
     for item in items:
         if str(Path(item["path"]).resolve()).casefold() == key:
             raise ValueError("该项目已在列表中")
-    entry = {"path": str(path), "name": " ".join((name or path.name or str(path)).split())[:80]}
+    entry = {
+        "path": str(path),
+        "name": " ".join((name or path.name or str(path)).split())[:80],
+    }
     items.append(entry)
     _save_projects(items)
     return entry

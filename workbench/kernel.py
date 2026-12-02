@@ -46,8 +46,14 @@ IDLE_SECONDS = 1800.0
 VERSION = "0.12.40"
 MODEL_PROTOCOLS = ("openai-completions", "openai-responses", "anthropic-messages")
 ISOLATED_FLAGS = (
-    "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates",
-    "--no-themes", "--no-approve", "--extension-runtime", "quickjs",
+    "--no-extensions",
+    "--no-mcp",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-approve",
+    "--extension-runtime",
+    "quickjs",
 )
 
 
@@ -57,6 +63,7 @@ def prepare() -> None:
 
 
 # ── 配置文件读写 ──────────────────────────────────────────────────────────────
+
 
 def read_object(path: Path) -> dict:
     try:
@@ -84,7 +91,12 @@ def workspace_path(raw: str) -> Path:
     path = (Path(raw).expanduser() if raw.strip() else WORKSPACE).resolve(strict=True)
     if not path.is_dir():
         raise ValueError("请选择有效的工作目录")
-    if path == DATA or DATA in path.parents and path != WORKSPACE and WORKSPACE not in path.parents:
+    if (
+        path == DATA
+        or DATA in path.parents
+        and path != WORKSPACE
+        and WORKSPACE not in path.parents
+    ):
         raise ValueError("不能在运行数据目录中启动会话")
     return path
 
@@ -92,12 +104,37 @@ def workspace_path(raw: str) -> Path:
 # ── 子进程环境 ────────────────────────────────────────────────────────────────
 
 _ENV_ALLOWLIST = {
-    "PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
-    "PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA", "APPDATA", "USERPROFILE",
-    "PROGRAMDATA", "TEMP", "TMP", "TMPDIR",
-    "HOME", "LANG", "LC_ALL", "TERM", "SHELL", "USER", "LOGNAME",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY",
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "PROGRAMDATA",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
 }
 
 
@@ -117,6 +154,7 @@ def process_environment(directory: Path) -> dict[str, str]:
 # ── 进程监护 ──────────────────────────────────────────────────────────────────
 # Windows 用 Job Object，POSIX 用进程组信号；两条实现共享同一组方法。
 
+
 class ProcessGuard(Protocol):
     def spawn_kwargs(self) -> dict: ...
     def attach(self, process: subprocess.Popen) -> None: ...
@@ -135,7 +173,10 @@ class WindowsJobGuard:
         kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         kernel.CreateJobObjectW.restype = wintypes.HANDLE
         kernel.SetInformationJobObject.argtypes = [
-            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
         ]
         kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
@@ -219,10 +260,13 @@ def create_guard() -> ProcessGuard:
 
 # ── 按行通道 ──────────────────────────────────────────────────────────────────
 
+
 class PiConnection:
     """与一个 pi-rust 子进程的按行 JSON 通道：请求/应答靠 id 配对。"""
 
-    def __init__(self, process: subprocess.Popen, guard: ProcessGuard, receive, disconnected) -> None:
+    def __init__(
+        self, process: subprocess.Popen, guard: ProcessGuard, receive, disconnected
+    ) -> None:
         self.process = process
         self.guard = guard
         self.receive = receive
@@ -246,8 +290,19 @@ class PiConnection:
         receive,
         disconnected,
     ) -> PiConnection:
-        args = [str(binary), *ISOLATED_FLAGS, "--mode", "rpc", "--session-dir", str(directory)]
-        args.extend(["--session", str(session_file)] if session_file else ["--session-id", identity])
+        args = [
+            str(binary),
+            *ISOLATED_FLAGS,
+            "--mode",
+            "rpc",
+            "--session-dir",
+            str(directory),
+        ]
+        args.extend(
+            ["--session", str(session_file)]
+            if session_file
+            else ["--session-id", identity]
+        )
         guard = create_guard()
         process = None
         try:
@@ -275,7 +330,9 @@ class PiConnection:
         self.serial += 1
         key = str(self.serial)
         future = asyncio.get_running_loop().create_future()
-        packet = (json.dumps({"type": kind, "id": key, **fields}, ensure_ascii=False) + "\n").encode()
+        packet = (
+            json.dumps({"type": kind, "id": key, **fields}, ensure_ascii=False) + "\n"
+        ).encode()
         if len(packet) > MAX_FRAME:
             raise ValueError("消息与附件合计超过运行器传输上限")
         self.pending[key] = future
@@ -339,7 +396,9 @@ class PiConnection:
             data = value.get("data")
             future.set_result(data if isinstance(data, dict) else {})
         else:
-            future.set_exception(RuntimeError(str(value.get("error") or "Pi Rust 拒绝了请求")[:2000]))
+            future.set_exception(
+                RuntimeError(str(value.get("error") or "Pi Rust 拒绝了请求")[:2000])
+            )
 
     async def drain_errors(self) -> None:
         stderr = self.process.stderr
@@ -368,10 +427,15 @@ class PiConnection:
         await asyncio.shield(self.closing_task)
 
     async def _close_process(self) -> None:
-        stdin, stdout, stderr = self.process.stdin, self.process.stdout, self.process.stderr
+        stdin, stdout, stderr = (
+            self.process.stdin,
+            self.process.stdout,
+            self.process.stderr,
+        )
         closing = (
             asyncio.create_task(asyncio.to_thread(stdin.close))
-            if stdin is not None else asyncio.create_task(asyncio.sleep(0))
+            if stdin is not None
+            else asyncio.create_task(asyncio.sleep(0))
         )
         try:
             await asyncio.to_thread(self._wait_then_kill, 3)
@@ -385,3 +449,126 @@ class PiConnection:
 
 def describe_host() -> str:
     return f"{platform.system()} {platform.machine()}"
+
+
+# ── 目录浏览（项目选择器） ────────────────────────────────────────────────────
+# 与 pi-web 一致：进程序内列目录，前端只负责呈现，不依赖系统对话框。
+
+def browse_start(directory: str | None = None) -> str:
+    """选择器的起点：给定目录 → 用户主目录。"""
+    if directory and Path(directory).expanduser().is_dir():
+        return str(Path(directory).expanduser().resolve())
+    return str(Path.home())
+
+
+def parent_of(directory: str) -> str | None:
+    """上一级；已经是根（含 Windows 盘符根）时返回 None。"""
+    path = Path(directory).expanduser()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    parent = resolved.parent
+    return None if parent == resolved else str(parent)
+
+
+def windows_drives() -> list[dict]:
+    """Windows 盘符列表；其它平台返回空。"""
+    if os.name != "nt":
+        return []
+    drives: list[dict] = []
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        root = Path(f"{letter}:\\")
+        try:
+            if root.is_dir():
+                drives.append({"name": f"{letter}:", "path": str(root)})
+        except OSError:
+            continue
+    return drives
+
+
+def list_directories(directory: str, limit: int = 500) -> list[dict]:
+    """列出可进入的子目录；不可读、坏链接直接跳过。"""
+    root = Path(directory).expanduser()
+    entries: list[dict] = []
+    with os.scandir(root) as scan:
+        for entry in scan:
+            if entry.name.startswith("."):
+                continue
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            entries.append({"name": entry.name, "path": str(root / entry.name)})
+            if len(entries) >= limit:
+                break
+    entries.sort(key=lambda item: item["name"].lower())
+    return entries
+
+
+def create_directory(parent: str, name: str) -> str:
+    """在当前目录下新建一个子目录；只接受单段名字。"""
+    clean = str(name or "").strip()
+    if not clean or clean in {".", ".."} or any(char in clean for char in "/\\0"):
+        raise ValueError("新目录名只能是一段文件夹名")
+    target = Path(parent).expanduser() / clean
+    target.mkdir()
+    return str(target.resolve())
+
+
+def send_to_recycle_bin(path: Path) -> None:
+    """删除但可还原：Windows 进回收站，POSIX 进用户 Trash 目录。"""
+    target = Path(path)
+    if not target.exists():
+        raise FileNotFoundError(f"路径不存在：{target}")
+    if os.name == "nt":
+        _windows_recycle(target)
+        return
+    _posix_trash(target)
+
+
+def _windows_recycle(path: Path) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_uint16),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    fo_delete = 3
+    flags = 0x0040 | 0x0010 | 0x0004  # 允许撤销 | 不确认 | 静默
+    operation = SHFILEOPSTRUCTW(
+        None, fo_delete, str(path) + "\0", None, flags, False, None, None,
+    )
+    code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
+    if code != 0:
+        raise OSError(f"移入回收站失败（代码 {code}）")
+
+
+def _posix_trash(path: Path) -> None:
+    import shutil
+    import time as time_module
+
+    trash = Path.home() / ".local" / "share" / "Trash"
+    files = trash / "files"
+    info = trash / "info"
+    files.mkdir(parents=True, exist_ok=True)
+    info.mkdir(parents=True, exist_ok=True)
+    stamp = time_module.strftime("%Y-%m-%dT%H:%M:%S")
+    destination = files / path.name
+    counter = 1
+    while destination.exists():
+        destination = files / f"{path.name}.{counter}"
+        counter += 1
+    (info / f"{destination.name}.trashinfo").write_text(
+        f"[Trash Info]\nPath={path}\nDeletionDate={stamp}\n", encoding="utf-8")
+    shutil.move(str(path), str(destination))

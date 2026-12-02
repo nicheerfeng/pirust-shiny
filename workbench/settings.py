@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +28,15 @@ from .config import (
     save_provider as write_provider,
     save_runner_choice,
 )
+from .kernel import (
+    browse_start,
+    create_directory,
+    list_directories,
+    parent_of,
+    windows_drives,
+)
 from .state import Workbench
-from .ui import build_settings, pick_directory, picker_available
+from .ui import build_picker_panel, build_settings
 
 
 def register_settings(wb: Workbench) -> None:
@@ -103,11 +110,17 @@ def register_settings(wb: Workbench) -> None:
             ui.modal_show(
                 ui.modal(
                     ui.p(f"删除服务商「{name}」？"),
-                    ui.p("只移除配置，不影响已有会话与存档。", class_="settings-block-desc"),
-                    title="删除服务商", easy_close=True,
+                    ui.p(
+                        "只移除配置，不影响已有会话与存档。",
+                        class_="settings-block-desc",
+                    ),
+                    title="删除服务商",
+                    easy_close=True,
                     footer=ui.div(
                         ui.modal_button("取消"),
-                        ui.input_action_button("provider_delete_yes", "删除", class_="btn-danger"),
+                        ui.input_action_button(
+                            "provider_delete_yes", "删除", class_="btn-danger"
+                        ),
                     ),
                 ),
                 session=session,
@@ -164,12 +177,21 @@ def register_settings(wb: Workbench) -> None:
         name = str(input.provider_edit() or "")
         provider = providers().get(name, {})
         ui.update_text("provider_id", value=name, session=session)
-        ui.update_text("provider_url", value=str(provider.get("baseUrl") or ""), session=session)
-        ui.update_select("provider_api", selected=str(provider.get("api") or "openai-completions"),
-                         session=session)
+        ui.update_text(
+            "provider_url", value=str(provider.get("baseUrl") or ""), session=session
+        )
+        ui.update_select(
+            "provider_api",
+            selected=str(provider.get("api") or "openai-completions"),
+            session=session,
+        )
         ui.update_text_area(
             "provider_models",
-            value=json.dumps(provider.get("models") or [{"id": "模型标识"}], ensure_ascii=False, indent=2),
+            value=json.dumps(
+                provider.get("models") or [{"id": "模型标识"}],
+                ensure_ascii=False,
+                indent=2,
+            ),
             session=session,
         )
 
@@ -185,8 +207,9 @@ def register_settings(wb: Workbench) -> None:
     @reactive.event(input.project_add_yes)
     def project_add_yes() -> None:
         try:
-            entry = add_project(str(input.project_add_path() or ""),
-                                       str(input.project_add_name() or ""))
+            entry = add_project(
+                str(input.project_add_path() or ""), str(input.project_add_name() or "")
+            )
             wb.project_cwd.set(entry["path"])
             wb.refresh_threads()
             wb.touch_sidebar()
@@ -194,45 +217,101 @@ def register_settings(wb: Workbench) -> None:
             wb.settings_status.set(f"已添加项目：{entry['name']}")
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"添加失败：{exc}")
+    def load_picker(path: str) -> None:
+        """列目录；失败时保留上一个位置并把原因写在面板里。"""
+        try:
+            resolved = browse_start(path)
+            entries = list_directories(resolved)
+        except (OSError, ValueError) as exc:
+            wb.picker_error.set(f"无法打开：{exc}")
+            return
+        wb.picker_path.set(resolved)
+        wb.picker_parent.set(parent_of(resolved) or "")
+        wb.picker_dirs.set(entries)
+        wb.picker_drives.set([])
+        wb.picker_error.set("")
 
     @reactive.effect
     @reactive.event(input.project_add_open)
-    async def project_add_open() -> None:
-        """直接弹系统目录选择器；不支持的平台才退化为手动输入。"""
-        if not picker_available():
-            project_add_manual_modal()
+    def project_add_open() -> None:
+        """打开进程内目录选择器；Windows 先列盘符。"""
+        wb.picker_open.set(True)
+        if os.name == "nt":
+            wb.picker_path.set("")
+            wb.picker_parent.set("")
+            wb.picker_dirs.set([])
+            wb.picker_drives.set(windows_drives())
+            wb.picker_error.set("")
+            return
+        load_picker(str(wb.read(wb.project_cwd) or ""))
+
+    @reactive.effect
+    @reactive.event(input.picker_close)
+    def picker_close() -> None:
+        wb.picker_open.set(False)
+        wb.picker_error.set("")
+
+    @reactive.effect
+    @reactive.event(input.picker_enter)
+    def picker_enter() -> None:
+        value = str(input.picker_enter() or "")
+        if value:
+            load_picker(value)
+
+    @reactive.effect
+    @reactive.event(input.picker_up)
+    def picker_up() -> None:
+        parent = wb.read(wb.picker_parent)
+        if parent:
+            load_picker(parent)
+        elif os.name == "nt":
+            wb.picker_path.set("")
+            wb.picker_parent.set("")
+            wb.picker_dirs.set([])
+            wb.picker_drives.set(windows_drives())
+            wb.picker_error.set("")
+
+    @reactive.effect
+    @reactive.event(input.picker_go)
+    def picker_go() -> None:
+        value = str(input.picker_path() or "").strip()
+        if value:
+            load_picker(value)
+
+    @reactive.effect
+    @reactive.event(input.picker_mkdir)
+    def picker_mkdir() -> None:
+        current = wb.read(wb.picker_path)
+        name = str(input.picker_new_name() or "").strip()
+        if not current:
+            wb.picker_error.set("先进入一个目录再新建")
             return
         try:
-            loop = asyncio.get_running_loop()
-            picked = await loop.run_in_executor(None, pick_directory)
-        except (RuntimeError, OSError):
-            picked = None
-        if not picked:
-            return  # 用户取消
+            created = create_directory(current, name)
+        except (OSError, ValueError) as exc:
+            wb.picker_error.set(f"新建失败：{exc}")
+            return
+        ui.update_text("picker_new_name", value="", session=session)
+        load_picker(created)
+
+    @reactive.effect
+    @reactive.event(input.picker_confirm)
+    def picker_confirm() -> None:
+        current = wb.read(wb.picker_path)
+        if not current:
+            wb.picker_error.set("请选择一个目录")
+            return
         try:
-            entry = add_project(picked, Path(picked).name)
+            entry = add_project(current, Path(current).name)
         except (ValueError, OSError) as exc:
-            wb.settings_status.set(f"添加失败：{exc}")
+            wb.picker_error.set(f"添加失败：{exc}")
             return
+        wb.picker_open.set(False)
         wb.project_cwd.set(entry["path"])
         wb.refresh_threads()
         wb.touch_sidebar()
         wb.settings_status.set(f"已添加项目：{entry['name']}")
 
-    def project_add_manual_modal() -> None:
-        ui.modal_show(
-            ui.modal(
-                ui.input_text("project_add_path", "项目路径", placeholder="例如 D:/work/my-project"),
-                ui.input_text("project_add_name", "显示名称（可留空）"),
-                ui.p("当前系统没有可用的目录对话框，请手动填写路径。", class_="settings-block-desc"),
-                title="添加项目", easy_close=True,
-                footer=ui.div(
-                    ui.modal_button("取消"),
-                    ui.input_action_button("project_add_yes", "添加", class_="btn-primary"),
-                ),
-            ),
-            session=session,
-        )
 
     @reactive.effect
     @reactive.event(input.project_remove)
@@ -241,8 +320,10 @@ def register_settings(wb: Workbench) -> None:
         if not path or path == "None":
             return
         busy = [
-            meta for meta in wb.runtime.thread_meta.values()
-            if meta.cwd and Path(meta.cwd).resolve() == Path(path).resolve()
+            meta
+            for meta in wb.runtime.thread_meta.values()
+            if meta.cwd
+            and Path(meta.cwd).resolve() == Path(path).resolve()
             and meta.sid in wb.runtime.generating_sessions
         ]
         if busy:
@@ -253,12 +334,27 @@ def register_settings(wb: Workbench) -> None:
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"移除失败：{exc}")
             return
-        if wb.read(wb.project_cwd) and Path(wb.read(wb.project_cwd)).resolve() == Path(path).resolve():
+        if (
+            wb.read(wb.project_cwd)
+            and Path(wb.read(wb.project_cwd)).resolve() == Path(path).resolve()
+        ):
             remaining = project_paths()
             wb.project_cwd.set(remaining[0] if remaining else "")
         wb.touch_sidebar()
 
     # ── 输出 ──────────────────────────────────────────────────────────────────
+
+    @output
+    @render.ui
+    def project_picker() -> Any:
+        return build_picker_panel(
+            open=bool(wb.picker_open.get()),
+            path=wb.picker_path.get(),
+            parent=wb.picker_parent.get(),
+            directories=wb.picker_dirs.get(),
+            drives=wb.picker_drives.get(),
+            error=wb.picker_error.get(),
+        )
 
     @output
     @render.ui
