@@ -49,6 +49,17 @@ def choices(values: list[str], empty_label: str | None = None) -> dict[str, str]
     }
 
 
+def wbtn(label: Any, event: str, *, kind: str = "primary", icon: str = "") -> Any:
+    """统一按钮：primary / ghost / icon，全部走 wbtn 样式，不用框架默认按钮。"""
+    return ui.tags.button(
+        (ui.tags.i(class_=icon) if icon else None),
+        label,
+        type="button",
+        class_=f"wbtn wbtn-{kind}",
+        onclick=f"Shiny.setInputValue('{event}', Math.random(), {{priority: 'event'}})",
+    )
+
+
 def action_button(input_id: str, label: Any, class_name: str = "nb-modal-btn") -> Any:
     return ui.tags.button(
         label,
@@ -621,115 +632,105 @@ def build_attachment_preview(uploads: list[dict]) -> Any:
 # ── 设置面板 ──────────────────────────────────────────────────────────────────
 
 
-def provider_cards(providers: dict) -> Any:
-    cards = []
-    for name, config_of in providers.items():
-        models_of = config_of.get("models") or []
-        chips = [str(m.get("id") or "") for m in models_of][:6]
-        extra = len(models_of) - len(chips)
-        has_key = bool(str(config_of.get("apiKey") or "").strip())
-        cards.append(
-            ui.div(
-                ui.div(
-                    ui.div(
-                        ui.span(
-                            class_="provider-dot" + ("" if has_key else " is-muted")
-                        ),
-                        ui.span(name, class_="provider-name"),
-                        class_="provider-title",
-                    ),
-                    ui.div(
-                        ui.tags.button(
-                            ui.tags.i(class_="bi bi-pencil"),
-                            type="button",
-                            class_="provider-action",
-                            title="编辑",
-                            onclick=(
-                                "Shiny.setInputValue('provider_action', "
-                                f"{{name: '{name}', action: 'edit'}}, {{priority: 'event'}})"
-                            ),
-                        ),
-                        ui.tags.button(
-                            ui.tags.i(class_="bi bi-clipboard"),
-                            type="button",
-                            class_="provider-action",
-                            title="复制地址",
-                            onclick=(
-                                "Shiny.setInputValue('provider_action', "
-                                f"{{name: '{name}', action: 'copy'}}, {{priority: 'event'}})"
-                            ),
-                        ),
-                        ui.tags.button(
-                            ui.tags.i(class_="bi bi-trash3"),
-                            type="button",
-                            class_="provider-action is-danger",
-                            title="删除",
-                            onclick=(
-                                "Shiny.setInputValue('provider_action', "
-                                f"{{name: '{name}', action: 'delete'}}, {{priority: 'event'}})"
-                            ),
-                        ),
-                        class_="provider-actions",
-                    ),
-                    class_="provider-head",
-                ),
-                ui.div(
-                    ui.span(str(config_of.get("baseUrl") or ""), class_="provider-url"),
-                    ui.span(" · ", class_="provider-sep"),
-                    ui.span(str(config_of.get("api") or ""), class_="provider-api"),
-                    ui.span(f" · {len(models_of)} 个模型", class_="provider-count"),
-                    class_="provider-meta",
-                ),
-                ui.div(
-                    *[ui.span(chip, class_="provider-chip") for chip in chips if chip],
-                    (
-                        ui.span(f"+{extra}", class_="provider-chip is-more")
-                        if extra > 0
-                        else None
-                    ),
-                    class_="provider-chips",
-                )
-                if chips
-                else None,
-                class_="provider-card",
-            )
+def provider_actions(name: str) -> Any:
+    def icon(action: str, glyph: str, title: str, extra: str = "") -> Any:
+        return ui.tags.button(
+            ui.tags.i(class_=glyph),
+            type="button",
+            class_=f"wbtn wbtn-icon{extra}",
+            title=title,
+            aria_label=title,
+            onclick=(
+                "Shiny.setInputValue('provider_action', "
+                f"{{name: '{name}', action: '{action}'}}, {{priority: 'event'}})"
+            ),
         )
+
     return ui.div(
-        ui.div(
-            ui.div(f"模型服务商（{len(providers)}）", class_="settings-block-title"),
-            ui.tags.button(
-                ui.tags.i(class_="bi bi-plus-lg"),
-                ui.tags.span("添加服务商"),
-                type="button",
-                class_="settings-add-btn",
-                onclick="Shiny.setInputValue('provider_new', Math.random(), {priority: 'event'})",
-            ),
-            class_="settings-block-head",
-        ),
-        ui.div(
-            ui.div(
-                "服务商独立保存，密钥只存在本机。新会话使用最近一次的模型与思考等级。",
-                class_="settings-block-desc",
-            ),
-            *cards,
-            ui.div("还没有配置服务商", class_="settings-empty") if not cards else None,
-            class_="provider-list",
-        ),
+        icon("edit", "bi bi-pencil", "编辑"),
+        icon("copy", "bi bi-clipboard", "复制地址"),
+        icon("delete", "bi bi-trash3", "删除", " wbtn-danger"),
+        class_="provider-actions",
     )
 
 
-def provider_form(selected: str, draft: dict) -> Any:
-    draft_models = draft.get("models") or [{"id": "模型标识"}]
+def provider_summary(name: str, config_of: dict) -> Any:
+    models_of = config_of.get("models") or []
+    chips = [str(m.get("id") or "") for m in models_of][:6]
+    extra = len(models_of) - len(chips)
+    has_key = bool(str(config_of.get("apiKey") or "").strip())
     return ui.div(
-        settings_row(
-            "标识",
-            None,
-            description="仅字母、数字、点、下划线、短横线",
-            children=ui.input_text(
-                "provider_id", None, value=selected, placeholder="例如 my-gateway"
+        ui.div(
+            ui.div(
+                ui.span(class_="provider-dot" + ("" if has_key else " is-muted")),
+                ui.span(name, class_="provider-name"),
+                class_="provider-title",
             ),
+            provider_actions(name),
+            class_="provider-head",
         ),
         ui.div(
+            ui.span(str(config_of.get("baseUrl") or ""), class_="provider-url"),
+            ui.span(" · ", class_="provider-sep"),
+            ui.span(str(config_of.get("api") or ""), class_="provider-api"),
+            ui.span(f" · {len(models_of)} 个模型", class_="provider-count"),
+            class_="provider-meta",
+        ),
+        ui.div(
+            *[ui.span(chip, class_="provider-chip") for chip in chips if chip],
+            (ui.span(f"+{extra}", class_="provider-chip is-more") if extra > 0 else None),
+            class_="provider-chips",
+        ) if chips else None,
+        class_="provider-card",
+    )
+
+
+def provider_cards(providers: dict, editing: str = "") -> Any:
+    """每张卡片自己展开成表单：编辑不再切换整页，其它卡片保持原状。"""
+    cards = [
+        ui.div(
+            provider_form(name, config_of, is_new=False)
+            if name == editing
+            else provider_summary(name, config_of),
+            class_="provider-card-shell" + (" is-editing" if name == editing else ""),
+        )
+        for name, config_of in providers.items()
+    ]
+    return ui.div(
+        ui.div(
+            ui.div(
+                ui.span(f"模型服务商（{len(providers)}）", class_="settings-block-title"),
+                ui.span("密钥只存在本机", class_="settings-block-desc"),
+                class_="settings-block-head-main",
+            ),
+            wbtn("添加服务商", "provider_new", kind="ghost", icon="bi bi-plus-lg"),
+            class_="settings-block-head",
+        ),
+        *cards,
+        ui.div("还没有配置服务商", class_="settings-empty") if not cards else None,
+    )
+
+
+def provider_form(selected: str, draft: dict, *, is_new: bool) -> Any:
+    """服务商表单：作为卡片内联展开，不再需要「返回列表」。"""
+    draft_models = draft.get("models") or [{"id": "模型标识"}]
+    return ui.div(
+        ui.div(
+            ui.span("新建服务商" if is_new else f"编辑 · {selected}", class_="provider-form-title"),
+            class_="provider-form-head",
+        ),
+        ui.div(
+            ui.div(
+                settings_row(
+                    "标识",
+                    None,
+                    description="字母、数字、点、下划线、短横线",
+                    children=ui.input_text(
+                        "provider_id", None, value=selected, placeholder="my-gateway"
+                    ),
+                ),
+                class_="settings-col",
+            ),
             ui.div(
                 settings_row(
                     "协议",
@@ -746,53 +747,53 @@ def provider_form(selected: str, draft: dict) -> Any:
                 ),
                 class_="settings-col",
             ),
+            class_="settings-grid-2",
+        ),
+        ui.div(
+            ui.div(
+                settings_row(
+                    "服务地址",
+                    None,
+                    description="HTTP 地址为明文传输",
+                    children=ui.input_text(
+                        "provider_url",
+                        None,
+                        value=str(draft.get("baseUrl") or ""),
+                        placeholder="https://api.example.com/v1",
+                    ),
+                ),
+                class_="settings-col",
+            ),
             ui.div(
                 settings_row(
                     "密钥",
                     None,
-                    description="留空保留原密钥",
-                    children=ui.input_password(
-                        "provider_key", None, placeholder="sk-..."
-                    ),
+                    description="留空则保留原密钥",
+                    children=ui.input_password("provider_key", None, placeholder="sk-..."),
                 ),
                 class_="settings-col",
             ),
             class_="settings-grid-2",
         ),
         settings_row(
-            "服务地址",
-            None,
-            description="HTTP 地址会被明文传输",
-            children=ui.input_text(
-                "provider_url",
-                None,
-                value=str(draft.get("baseUrl") or ""),
-                placeholder="https://api.example.com/v1",
-            ),
-        ),
-        settings_row(
             "模型定义",
             None,
-            description='JSON 数组，例如 [{"id": "gpt-5", "contextWindow": 200000}]',
-            children=ui.input_text_area(
-                "provider_models",
-                None,
-                value=json.dumps(draft_models, ensure_ascii=False, indent=2),
-                rows=10,
+            description='JSON 数组，如 [{"id": "gpt-5", "contextWindow": 200000}]',
+            children=ui.div(
+                ui.input_text_area(
+                    "provider_models",
+                    None,
+                    value=json.dumps(draft_models, ensure_ascii=False, indent=2),
+                    rows=6,
+                    spellcheck="false",
+                ),
+                class_="settings-json",
             ),
         ),
         ui.div(
-            ui.tags.button(
-                ui.tags.i(class_="bi bi-arrow-left"),
-                ui.tags.span("返回列表"),
-                type="button",
-                class_="settings-link-btn",
-                onclick="Shiny.setInputValue('provider_cancel', Math.random(), {priority: 'event'})",
-            ),
-            action_button(
-                "save_provider", "保存服务商", "nb-modal-btn nb-modal-btn-primary"
-            ),
-            class_="settings-card-footer",
+            wbtn("取消", "provider_cancel", kind="ghost"),
+            wbtn("保存", "save_provider", kind="primary"),
+            class_="provider-form-actions",
         ),
         class_="settings-card",
     )
@@ -815,6 +816,7 @@ def build_settings(
 ) -> Any:
     appearance = appearance or {}
     active = " active" if open else ""
+    active_section = section if section in {"runner", "models", "appearance"} else "runner"
     runner_options = {"": "自动（按当前系统）"}
     for item in runners:
         suffix = "" if item["matches_host"] else " · 非本机平台"
@@ -825,113 +827,127 @@ def build_settings(
         if runner_hint
         else ui.span("就绪", class_="settings-pill is-ok")
     )
-    if provider_mode == "browse":
-        provider_card = provider_cards(providers)
-    else:
-        provider_card = provider_form(
-            provider_selected, providers.get(provider_selected, {})
-        )
-
-    sections = [
-        ("runner", localized("运行器", "Runtime", "執行器")),
-        ("models", localized("模型", "Models", "模型")),
-        ("appearance", localized("外观", "Appearance", "外觀")),
-    ]
-    active_section = section if section in {name for name, _ in sections} else "runner"
-    rail = ui.div(
-        *[
+    def accordion(name: str, title: Any, summary: str, body: Any) -> Any:
+        opened = name == active_section
+        return ui.div(
             ui.tags.button(
-                label,
+                ui.span(title, class_="acc-title"),
+                ui.span(summary, class_="acc-summary"),
+                ui.tags.i(class_="bi bi-chevron-down acc-chevron", **{"aria-hidden": "true"}),
                 type="button",
-                class_="settings-rail-item"
-                + (" is-active" if name == active_section else ""),
+                class_="acc-head",
+                aria_expanded="true" if opened else "false",
                 onclick=(
                     "Shiny.setInputValue('settings_section', "
-                    f"'{name}', {{priority: 'event'}})"
+                    f"'{'' if opened else name}', {{priority: 'event'}})"
                 ),
-            )
-            for name, label in sections
-        ],
-        class_="settings-rail",
+            ),
+            ui.div(
+                ui.div(body, class_="acc-body-inner"),
+                class_="acc-body",
+            ),
+            class_="acc-section" + (" is-open" if opened else ""),
+        )
+
+    runner_body = ui.div(
+        ui.div(
+            settings_row(
+                "当前平台",
+                ui.span(platform_text, class_="settings-mono"),
+                description="决定「自动」时加载哪个可执行文件",
+            ),
+            settings_row(
+                "运行器",
+                ui.input_select(
+                    "settings_runner", None, choices=runner_options, selected=runner_selected
+                ),
+            ),
+            settings_row(
+                "状态", runner_state, description=runner_hint or f"已加载 {binary_name}"
+            ),
+            ui.div(
+                wbtn("保存运行器", "save_defaults", kind="primary"),
+                class_="settings-card-actions",
+            ),
+            class_="settings-card",
+        ),
+        class_="acc-stack",
     )
 
-    if active_section == "runner":
-        pane = ui.div(
-            ui.div(localized("运行器", "Runtime", "執行器"), class_="settings-block-title"),
-            ui.div(
-                settings_row(
-                    "当前平台",
-                    ui.span(platform_text, class_="settings-mono"),
-                    description="决定「自动」时加载哪个可执行文件",
+    models_body = ui.div(
+        provider_cards(providers, provider_selected if provider_mode == "edit" else ""),
+        ui.div(provider_form("", {}, is_new=True), class_="provider-card-shell is-editing")
+        if provider_mode == "create"
+        else None,
+        class_="acc-stack",
+    )
+
+    appearance_body = ui.div(
+        ui.div(
+            settings_row(
+                localized("界面语言", "Interface language", "介面語言"),
+                ui.input_select(
+                    "workspace_language",
+                    None,
+                    choices={"zh-Hans": "简体中文", "zh-Hant": "繁體中文", "en": "English"},
+                    selected=appearance.get("language", "zh-Hans"),
                 ),
-                settings_row(
-                    "运行器",
-                    ui.input_select(
-                        "settings_runner",
-                        None,
-                        choices=runner_options,
-                        selected=runner_selected,
-                    ),
+            ),
+            settings_row(
+                "信息密度",
+                ui.input_select(
+                    "workspace_density",
+                    None,
+                    choices={"normal": "标准", "compact": "紧凑"},
+                    selected=appearance.get("density"),
                 ),
-                settings_row(
-                    "状态",
-                    runner_state,
-                    description=runner_hint or f"已加载 {binary_name}",
+            ),
+            settings_row(
+                "对话字号",
+                ui.input_select(
+                    "workspace_font",
+                    None,
+                    choices={"normal": "标准", "large": "加大"},
+                    selected=appearance.get("font"),
                 ),
-                class_="settings-card",
             ),
             ui.div(
-                action_button("save_defaults", "保存运行器", "nb-modal-btn nb-modal-btn-primary"),
-                class_="settings-actions",
+                wbtn("保存外观", "save_appearance", kind="primary"),
+                class_="settings-card-actions",
             ),
-            class_="settings-block",
-        )
-    elif active_section == "models":
-        # 模型区只保留服务商管理；输入区的可选模型与连通性检查已下线
-        pane = ui.div(provider_card, class_="settings-block")
-    else:
-        pane = ui.div(
-            ui.div(localized("外观", "Appearance", "外觀"), class_="settings-block-title"),
-            ui.div(
-                settings_row(
-                    localized("界面语言", "Interface language", "介面語言"),
-                    ui.input_select(
-                        "workspace_language",
-                        None,
-                        choices={
-                            "zh-Hans": "简体中文",
-                            "zh-Hant": "繁體中文",
-                            "en": "English",
-                        },
-                        selected=appearance.get("language", "zh-Hans"),
-                    ),
-                ),
-                settings_row(
-                    "信息密度",
-                    ui.input_select(
-                        "workspace_density",
-                        None,
-                        choices={"normal": "标准", "compact": "紧凑"},
-                        selected=appearance.get("density"),
-                    ),
-                ),
-                settings_row(
-                    "对话字号",
-                    ui.input_select(
-                        "workspace_font",
-                        None,
-                        choices={"normal": "标准", "large": "加大"},
-                        selected=appearance.get("font"),
-                    ),
-                ),
-                class_="settings-card",
+            class_="settings-card",
+        ),
+        class_="acc-stack",
+    )
+
+    language_labels = {"zh-Hans": "简体中文", "zh-Hant": "繁體中文", "en": "English"}
+    density_labels = {"normal": "标准", "compact": "紧凑"}
+    provider_count = len(providers)
+    sections = (
+        accordion(
+            "runner",
+            localized("运行器", "Runtime", "執行器"),
+            runner_hint or f"就绪 · {binary_name}",
+            runner_body,
+        ),
+        accordion(
+            "models",
+            localized("模型", "Models", "模型"),
+            f"{provider_count} 个服务商",
+            models_body,
+        ),
+        accordion(
+            "appearance",
+            localized("外观", "Appearance", "外觀"),
+            " · ".join(
+                (
+                    language_labels.get(appearance.get("language", "zh-Hans"), "简体中文"),
+                    density_labels.get(str(appearance.get("density")), "标准"),
+                )
             ),
-            ui.div(
-                action_button("save_appearance", "保存外观", "nb-modal-btn nb-modal-btn-primary"),
-                class_="settings-actions",
-            ),
-            class_="settings-block",
-        )
+            appearance_body,
+        ),
+    )
 
     return ui.div(
         ui.div(
@@ -945,10 +961,10 @@ def build_settings(
                 ),
                 class_="settings-sheet-head",
             ),
-            ui.div(rail, ui.div(pane, class_="settings-pane"), class_="settings-sheet-body"),
+            ui.div(*sections, class_="settings-sheet-body"),
             ui.div(
                 ui.tags.span(status, class_="settings-status"),
-                action_button("cancel_settings", "关闭"),
+                wbtn("关闭", "cancel_settings", kind="ghost"),
                 class_="settings-sheet-footer",
             ),
             class_="settings-sheet",

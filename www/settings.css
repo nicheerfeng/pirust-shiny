@@ -14,7 +14,8 @@
 .settings-sheet {
 	display: flex;
 	flex-direction: column;
-	height: min(90vh, 880px);
+	height: auto;
+	max-height: min(88vh, 900px);
 	min-height: 0;
 	background: #fff;
 }
@@ -52,77 +53,164 @@
 	color: #252a31;
 }
 
-/* 滚动内容区 */
+/* 内容区：单列手风琴 */
 .settings-sheet-body {
-	flex: 1;
-	min-height: 0;
-	display: grid;
-	grid-template-columns: 168px minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: #c8cdd6 transparent;
 }
 
-.settings-rail {
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-	padding: 16px 10px;
-	border-right: 1px solid #edf0f4;
-	background: #fafbfd;
+.acc-section {
+  border: 1px solid #e3e7ee;
+  border-radius: 9px;
+  background: #fff;
+  overflow: hidden;
+  flex: none;
 }
 
-.settings-rail-item {
-	text-align: left;
-	padding: 8px 12px;
-	border: 0;
-	border-radius: 8px;
-	background: transparent;
-	color: #4a5261;
-	font-size: 13px;
-	cursor: pointer;
+.acc-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
 }
 
-.settings-rail-item:hover {
-	background: #eef1f6;
+.acc-head:hover { background: #f7f9fc; }
+
+.acc-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: #252a31;
+  flex: none;
 }
 
-.settings-rail-item.is-active {
-	background: #e8effb;
-	color: #1a5ed4;
-	font-weight: 650;
+.acc-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: #8a919c;
+  text-align: right;
 }
 
-.settings-pane {
-	min-width: 0;
-	overflow-y: auto;
-	padding: 20px 24px 16px;
-	display: flex;
-	flex-direction: column;
-	gap: 18px;
-	scrollbar-width: thin;
-	scrollbar-color: #c8cdd6 transparent;
+.acc-chevron {
+  flex: none;
+  color: #9aa3b0;
+  transition: transform 0.16s ease;
 }
+
+.acc-section.is-open .acc-chevron { transform: rotate(180deg); }
+
+.acc-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.18s ease;
+}
+
+.acc-section.is-open .acc-body { grid-template-rows: 1fr; }
+
+.acc-body-inner {
+  min-height: 0;
+  overflow: hidden;
+  padding: 0 12px;
+  transition: padding 0.18s ease;
+}
+
+.acc-section.is-open .acc-body-inner { padding: 0 12px 12px; }
+
+.acc-stack { display: flex; flex-direction: column; gap: 8px; }
+
+/* 按钮体系：全部自定义，不继承框架默认按钮 */
+.wbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font-size: 12.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wbtn i { font-size: 12px; }
+
+.wbtn-primary {
+  background: #1a5ed4;
+  color: #fff;
+  font-weight: 600;
+}
+
+.wbtn-primary:hover { background: #1750b8; }
+
+.wbtn-ghost {
+  background: transparent;
+  border-color: #dfe5ee;
+  color: #4a5261;
+}
+
+.wbtn-ghost:hover { background: #f1f4f9; border-color: #cfd8e5; }
+
+.wbtn-icon {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  background: transparent;
+  color: #6b7280;
+}
+
+.wbtn-icon:hover { background: #eef1f6; color: #252a31; }
+
+.wbtn-danger:hover { background: #fdeaea; color: #b3261e; }
+
+.wbtn:focus-visible,
+.acc-head:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(36, 107, 254, 0.22);
+}
+
+.wbtn:disabled,
+.wbtn[disabled] { opacity: 0.45; cursor: not-allowed; }
 
 /* 分节标题 */
 .settings-block {
 	display: flex;
 	flex-direction: column;
-	gap: 8px;
+	gap: 6px;
 }
 .settings-block-title {
-	font-size: 14px;
+	font-size: 12.5px;
 	font-weight: 650;
-	color: #252a31;
+	color: #6b7280;
 	padding-left: 2px;
+	letter-spacing: 0.02em;
 }
 
 /* 卡片与行 */
 .settings-card {
 	border: 1px solid #e3e7ee;
-	border-radius: 10px;
+	border-radius: 8px;
 	background: #fff;
 	overflow: hidden;
 }
 .settings-row {
-	padding: 14px 20px;
+	padding: 7px 12px;
 }
 .settings-row + .settings-row {
 	border-top: 1px solid #edf0f4;
@@ -131,24 +219,23 @@
 .settings-row-head {
 	display: flex;
 	align-items: center;
-	gap: 16px;
-	min-height: 30px;
+	gap: 12px;
 }
 .settings-row-main {
 	min-width: 0;
 	flex: 1;
 }
 .settings-row-label {
-	font-size: 13.5px;
-	font-weight: 550;
+	font-size: 12.5px;
+	font-weight: 600;
 	color: #252a31;
-	line-height: 1.4;
+	line-height: 1.35;
 }
 .settings-row-desc {
-	margin-top: 2px;
-	font-size: 11.5px;
-	line-height: 1.5;
-	color: #7a808a;
+	margin-top: 1px;
+	font-size: 11px;
+	line-height: 1.4;
+	color: #8a919c;
 	overflow-wrap: anywhere;
 }
 .settings-row-control {
@@ -158,7 +245,7 @@
 	gap: 8px;
 }
 .settings-row-body {
-	margin-top: 8px;
+	margin-top: 5px;
 }
 
 /* 行内控件：去掉 Shiny 默认标签与容器边距 */
@@ -181,11 +268,11 @@
 .settings-row select.form-select,
 .settings-row-body select.form-select,
 .settings-grid-2 select.form-select {
-	height: 34px;
+	height: 30px;
 	border: 1px solid #d7dce5;
-	border-radius: 8px;
+	border-radius: 7px;
 	background-color: #fff;
-	font-size: 13px;
+	font-size: 12.5px;
 	color: #252a31;
 	padding: 0 30px 0 12px;
 	box-shadow: none;
@@ -279,19 +366,9 @@
 	color: #7a808a;
 	overflow-wrap: anywhere;
 }
-.settings-sheet-footer .nb-modal-btn {
-	height: 34px;
-	padding: 0 18px;
-	font-size: 13px;
-	border-radius: 8px;
-}
-.settings-sheet-footer .nb-modal-btn-primary {
-	border-color: #246bfe;
-	background: #246bfe;
-	color: #fff;
-}
-.settings-sheet-footer .nb-modal-btn-primary:hover {
-	background: #1a5ed4;
+.settings-sheet-footer .wbtn {
+	height: 30px;
+	padding: 0 16px;
 }
 
 @media (max-width: 720px) {
@@ -555,4 +632,80 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* 表单区收紧：库表单行高统一到 30px，避免大片留白 */
+.acc-body-inner .form-control,
+.acc-body-inner .form-select {
+	height: 30px;
+	padding: 0 9px;
+	font-size: 12.5px;
+	border-radius: 7px;
+}
+
+.acc-body-inner .form-group,
+.acc-body-inner .shiny-input-container {
+	margin-bottom: 0;
+}
+
+.settings-row-body input.form-control {
+	height: 30px;
+}
+
+.settings-json textarea.form-control {
+	height: auto;
+	min-height: 178px;
+	padding: 8px 10px;
+	font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+	font-size: 11.5px;
+	line-height: 1.5;
+	resize: vertical;
+}
+
+/* 服务商表单：卡片内联展开 */
+.provider-card-shell.is-editing {
+	border: 1px solid #d7e2f5;
+	border-radius: 9px;
+	background: #fbfdff;
+	padding: 8px 10px;
+}
+
+.provider-form-head {
+	padding: 2px 2px 6px;
+	font-size: 12.5px;
+	font-weight: 650;
+	color: #2457d6;
+}
+
+.provider-form-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+	padding: 8px 2px 2px;
+}
+
+.settings-block-head-main {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	min-width: 0;
+}
+
+.settings-block-head-main .settings-block-desc { margin: 0; }
+
+.settings-sheet-head {
+	padding: 12px 18px;
+}
+
+.settings-sheet-footer {
+	padding: 8px 16px;
+}
+
+/* 卡片底部的保存行：与卡片同一边框，不再漂浮 */
+.settings-card-actions {
+	display: flex;
+	justify-content: flex-end;
+	padding: 8px 12px;
+	border-top: 1px solid #edf0f4;
+	background: #fbfcfd;
 }
