@@ -1,30 +1,62 @@
-"""把 pi-rust 的 JSONL RPC 适配成参考项目 app.py 需要的 Agent 服务接口。
+"""通道层：pi-rust 会话客户端与进程池。
 
-接口对齐参考项目的 PiAgentService：
-    list_thread_summaries / ui_options / model_supports_images
-    start / resume_thread / read_thread_messages / stream_turn_items
-    interrupt / rename_thread / archive_thread
-    token_usage_snapshot / read_thread_token_usage
+一个 PirustService 对应一个会话（一个 pi-rust 子进程），负责：
+    生命周期  start / resume_thread / interrupt / close
+    回合      stream_turn_items 把运行器事件归一化成 ("event"|"delta"|"final", 载荷)
+    会话属性  set_model / set_thinking / rename_thread / archive_thread
+    ／用量     token_usage_snapshot / read_thread_token_usage
+
+RuntimePool 管进程数量与空闲回收：最多 MAX_PROCESSES 个，空闲 IDLE_SECONDS 秒释放。
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
+import contextlib
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 
-import pirust_history as history
-import pirust_models as models
-from pirust_bridge import PiConnection
-from pirust_config import MAX_FRAME, SESSIONS, workspace_path
+from .config import (
+    BINARY,
+    binary_problem,
+    catalog_options,
+    public_catalog,
+    recent,
+    remember,
+    resolve_model,
+    resolve_thinking,
+)
+from .data import (
+    Thread,
+    checked_file,
+    create,
+    directory,
+    entries_of,
+    file_for,
+    file_for_safe,
+    get,
+    message_blocks,
+    message_items,
+    threads,
+    update,
+    usage_of,
+)
+from .kernel import IDLE_SECONDS, MAX_PROCESSES, PiConnection, workspace_path
+
+PROVIDER = "pi-rust"
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 摘要结构（对齐参考项目的 AgentThreadSummary 字段）
-# ──────────────────────────────────────────────────────────────────────────────
+def _int(value: object, default: int = 0) -> int:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+# ── 会话标识 ──────────────────────────────────────────────────────────────────
 
 @dataclass
 class ThreadSummary:
@@ -32,9 +64,9 @@ class ThreadSummary:
     title: str
     preview: str = ""
     cwd: str = ""
-    source: str = "pi-rust"
+    source: str = PROVIDER
     updated_at: str = ""
-    provider: str = "pi-rust"
+    provider: str = PROVIDER
     source_kind: str = "pi"
     parent_thread_id: str = ""
 
@@ -43,14 +75,10 @@ def provider_sid(provider: str, native_id: str) -> str:
     return f"{provider}:{native_id}"
 
 
-def native_thread_id(sid: str, provider: str = "pi-rust") -> str:
+def native_thread_id(sid: str, provider: str = PROVIDER) -> str:
     prefix = f"{provider}:"
     return sid[len(prefix):] if sid.startswith(prefix) else sid
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 设置
-# ──────────────────────────────────────────────────────────────────────────────
 
 @dataclass
 class PirustSettings:
@@ -60,103 +88,21 @@ class PirustSettings:
     thread_id: str = ""
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 会话文件与 token 统计
-# ──────────────────────────────────────────────────────────────────────────────
-
-def _entries(path: Path) -> list[dict]:
-    out: list[dict] = []
-    with path.open("rb") as handle:
-        while line := handle.readline(MAX_FRAME + 1):
-            if len(line) > MAX_FRAME:
-                break
-            try:
-                entry = json.loads(line)
-            except (ValueError, UnicodeError):
-                continue
-            if isinstance(entry, dict) and entry.get("type") != "session":
-                out.append(entry)
-    return out
-
-
-def _usage_of(path: Path) -> dict[str, Any] | None:
-    """读取当前分支最后一条带 usage 的助手消息。"""
-    last: dict[str, Any] | None = None
-    used = 0
-    inp = out = cache_read = cache_write = 0
-    for entry in _entries(path):
-        message = entry.get("message")
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        usage = message.get("usage")
-        if not isinstance(usage, dict):
-            continue
-        inp += int(usage.get("input") or 0)
-        out += int(usage.get("output") or 0)
-        cache_read += int(usage.get("cacheRead") or 0)
-        cache_write += int(usage.get("cacheWrite") or 0)
-        turn_input = int(usage.get("input") or 0)
-        turn_output = int(usage.get("output") or 0)
-        turn_cache = int(usage.get("cacheRead") or 0) + int(usage.get("cacheWrite") or 0)
-        last = {
-            "input": turn_input,
-            "output": turn_output,
-            "totalTokens": int(usage.get("totalTokens") or 0) or turn_input + turn_output,
-        }
-        if turn_input + turn_output + turn_cache:
-            used = turn_input + turn_cache + turn_output
-    if last is None:
-        return None
-    return {
-        "used": used,
-        "last": last,
-        "total": {
-            "input": inp,
-            "output": out,
-            "cacheRead": cache_read,
-            "cacheWrite": cache_write,
-            "totalTokens": inp + out,
-        },
-    }
-
-
-def _context_window(model_key: str) -> int:
+def context_window(model_key: str) -> int:
     provider, _, model_id = str(model_key or "").partition("/")
-    for item in models.public_catalog():
+    for item in public_catalog():
         if item["provider"] == provider and item["id"] == model_id:
-            return int(item.get("contextWindow") or 0)
+            return _int(item.get("contextWindow"))
     return 0
 
 
-def _message_to_items(message: dict) -> list[dict]:
-    """把存档消息转成参考项目 read_thread_messages 的结构。"""
-    role = str(message.get("role") or "")
-    if role not in {"user", "assistant"}:
-        return []
-    text, thinking, _ = history.message_blocks(message)
-    images: list[dict] = []
-    content = message.get("content")
-    if isinstance(content, list):
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "image":
-                images.append({"name": "图片", "kind": "image", "url": "", "path": ""})
-    if not text and not images:
-        return []
-    item: dict[str, Any] = {"role": role, "text": text or f"[{len(images)} 张图片]", "status": "done"}
-    if images:
-        item["attachments"] = images
-    return [item]
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 服务
-# ──────────────────────────────────────────────────────────────────────────────
+# ── 会话客户端 ────────────────────────────────────────────────────────────────
 
 class PirustService:
     def __init__(self, settings: PirustSettings) -> None:
         self.settings = settings
         self.conn: PiConnection | None = None
-        self.thread: history.Thread | None = None
+        self.thread: Thread | None = None
         self.catalog: list[dict] = []
         self.levels: list[str] = []
         self.usage: dict[str, Any] = {}
@@ -170,12 +116,9 @@ class PirustService:
 
     @staticmethod
     def ui_options() -> tuple[dict[str, str], str, str]:
-        options: dict[str, str] = {}
-        for item in models.public_catalog():
-            key = f'{item["provider"]}/{item["id"]}'
-            options[key] = f'{item["name"]} · {item["provider"]}'
-        default_model = models.resolve_model("")
-        default_thinking = models.recent()["thinking"] or "medium"
+        options = catalog_options()
+        default_model = resolve_model("")
+        default_thinking = recent()["thinking"] or "medium"
         return options, default_model, default_thinking
 
     @staticmethod
@@ -183,7 +126,7 @@ class PirustService:
         provider, _, model_id = str(model_key or "").partition("/")
         return any(
             item["provider"] == provider and item["id"] == model_id and item["vision"]
-            for item in models.public_catalog()
+            for item in public_catalog()
         )
 
     @staticmethod
@@ -196,7 +139,7 @@ class PirustService:
     ) -> list[ThreadSummary]:
         keyword = search_term.strip().lower()
         rows: list[ThreadSummary] = []
-        for thread in history.threads():
+        for thread in threads():
             if cwd and Path(thread.cwd).resolve() != Path(cwd).resolve():
                 continue
             if thread.archived:
@@ -204,11 +147,11 @@ class PirustService:
             if keyword and keyword not in thread.title.lower() and keyword not in thread.id.lower():
                 continue
             rows.append(ThreadSummary(
-                thread_id=provider_sid("pi-rust", thread.id),
+                thread_id=provider_sid(PROVIDER, thread.id),
                 title=thread.title,
                 preview=thread.title,
                 cwd=thread.cwd,
-                updated_at=str(int(thread.updated)),
+                updated_at=str(_int(thread.updated)),
                 parent_thread_id="",
             ))
             if len(rows) >= limit:
@@ -218,31 +161,31 @@ class PirustService:
     @staticmethod
     def list_archived(cwd: str = "") -> list[ThreadSummary]:
         rows = []
-        for thread in history.threads():
+        for thread in threads():
             if not thread.archived:
                 continue
             if cwd and Path(thread.cwd).resolve() != Path(cwd).resolve():
                 continue
             rows.append(ThreadSummary(
-                thread_id=provider_sid("pi-rust", thread.id),
+                thread_id=provider_sid(PROVIDER, thread.id),
                 title=thread.title, preview=thread.title, cwd=thread.cwd,
-                updated_at=str(int(thread.updated)),
+                updated_at=str(_int(thread.updated)),
             ))
         return rows
 
     @staticmethod
     def read_thread_token_usage(thread_id: str, *, cwd: str = "", session_dir: str = "") -> dict | None:
         try:
-            thread = history.get(native_thread_id(thread_id))
-            path = history.file_for(thread)
+            thread = get(native_thread_id(thread_id))
+            path = file_for(thread)
         except (ValueError, OSError):
             return None
         if path is None:
             return None
-        usage = _usage_of(path)
+        usage = usage_of(path)
         if usage is None:
             return None
-        usage["context"] = _context_window(thread.model)
+        usage["context"] = context_window(thread.model)
         return usage
 
     # ── 生命周期 ──────────────────────────────────────────────────────────────
@@ -253,28 +196,32 @@ class PirustService:
     def idle_seconds(self) -> float:
         return time.monotonic() - self.last_used_at
 
-    def _thread_row(self) -> history.Thread:
+    def _thread_row(self) -> Thread:
         if self.thread is not None:
             return self.thread
         native = native_thread_id(self.settings.thread_id)
         if native:
-            self.thread = history.get(native)
+            self.thread = get(native)
             return self.thread
-        self.thread = history.create(workspace_path(self.settings.cwd), self.settings.model, self.settings.thinking)
-        self.settings.thread_id = provider_sid("pi-rust", self.thread.id)
-        return self.thread
+        thread = create(workspace_path(self.settings.cwd), self.settings.model, self.settings.thinking)
+        self.thread = thread
+        self.settings.thread_id = provider_sid(PROVIDER, thread.id)
+        return thread
 
     async def _connect(self) -> PiConnection:
         if self.conn is not None and not self.conn.reader.done():
             return self.conn
+        problem = binary_problem()
+        if problem:
+            raise RuntimeError(problem)
         thread = self._thread_row()
         self._cwd = Path(thread.cwd)
-        directory = history.directory(thread)
-        directory.mkdir(parents=True, exist_ok=True)
-        path = history.file_for(thread)
+        directory_path = directory(thread)
+        directory_path.mkdir(parents=True, exist_ok=True)
+        path = file_for(thread)
         self._events = asyncio.Queue()
         conn = PiConnection.start(
-            self._cwd, directory, thread.id, path,
+            self._cwd, directory_path, thread.id, path, BINARY,
             self._on_event, self._on_disconnect,
         )
         self.conn = conn
@@ -289,7 +236,7 @@ class PirustService:
         # 模型：会话自身 → 最近使用 → 列表第一个
         target = thread.model if thread.model in available else ""
         if not target:
-            latest = models.recent()["model"]
+            latest = recent()["model"]
             target = latest if latest in available else ""
         if not target and self.catalog:
             first = self.catalog[0]
@@ -298,18 +245,19 @@ class PirustService:
             provider, _, model_id = target.partition("/")
             await conn.request("set_model", provider=provider, modelId=model_id)
             if thread.model != target:
-                self.thread = history.update(thread.id, model=target)
+                self.thread = update(thread.id, model=target)
 
         # 思考等级：会话自身 → 最近使用 → 第一个可用
         self.levels = await self._levels(conn)
-        level = models.resolve_thinking(thread.thinking, self.levels)
+        level = resolve_thinking(thread.thinking, self.levels)
         if level:
             await conn.request("set_thinking_level", level=level)
             if thread.thinking != level:
-                self.thread = history.update(thread.id, thinking=level)
+                self.thread = update(thread.id, thinking=level)
 
         self._bind_file(state)
-        models.remember(self.thread.model, self.thread.thinking)
+        if self.thread is not None:
+            remember(self.thread.model, self.thread.thinking)
         return conn
 
     @staticmethod
@@ -337,12 +285,12 @@ class PirustService:
         if not isinstance(raw, str) or self.thread is None:
             return
         path = Path(raw)
-        if path.parent != history.directory(self.thread) or path.suffix != ".jsonl":
+        if path.parent != directory(self.thread) or path.suffix != ".jsonl":
             raise ValueError("Pi Rust 返回的存档位置超出会话目录")
         if path.is_file():
-            history.checked_file(self.thread, path)
+            checked_file(self.thread, path)
             if self.thread.file != path.name:
-                self.thread = history.update(self.thread.id, file=path.name)
+                self.thread = update(self.thread.id, file=path.name)
 
     def _on_event(self, event: dict) -> None:
         if self._events is not None:
@@ -358,8 +306,8 @@ class PirustService:
 
     async def resume_thread(self, thread_id: str) -> str:
         native = native_thread_id(thread_id)
-        self.settings.thread_id = provider_sid("pi-rust", native)
-        self.thread = history.get(native)
+        self.settings.thread_id = provider_sid(PROVIDER, native)
+        self.thread = get(native)
         if self.conn is not None:
             await self.conn.close()
             self.conn = None
@@ -368,19 +316,22 @@ class PirustService:
 
     async def read_thread_messages(self) -> list[dict]:
         thread = self._thread_row()
-        path = history.file_for(thread)
+        path = file_for(thread)
         if path is None:
             return []
         items: list[dict] = []
-        for entry in _entries(path):
+        for entry in entries_of(path):
             message = entry.get("message")
             if isinstance(message, dict):
-                items.extend(_message_to_items(message))
+                items.extend(message_items(message))
         return items
+
+    # ── 回合 ──────────────────────────────────────────────────────────────────
 
     async def stream_turn_items(
         self, prompt: str, image_paths: list[str] | None = None
     ) -> AsyncIterator[tuple[str, Any]]:
+        """把一次回合压成三种载荷：event（过程）、delta（增量文本）、final（最终回答）。"""
         conn = await self._connect()
         if self._events is None:
             raise RuntimeError("事件队列未初始化")
@@ -391,7 +342,7 @@ class PirustService:
         if image_paths and selected is not None and not selected["vision"]:
             raise ValueError("当前模型不支持图片，请切换到支持图片的模型")
 
-        images = await asyncio.to_thread(_load_images, image_paths or [])
+        images = await asyncio.to_thread(load_images, image_paths or [])
         self._assistant_text = ""
         self._turn = asyncio.get_running_loop().create_future()
         await conn.request("prompt", message=prompt, images=images)
@@ -418,7 +369,7 @@ class PirustService:
                 elif kind == "message_end":
                     message = event.get("message") or {}
                     if isinstance(message, dict) and message.get("role") == "assistant":
-                        text, _, _ = history.message_blocks(message)
+                        text, _, _ = message_blocks(message)
                         if text:
                             self._assistant_text = text
                         usage = message.get("usage")
@@ -439,31 +390,31 @@ class PirustService:
                     }
                 elif kind in {"auto_compaction_start", "compaction_start"}:
                     yield "event", {"kind": "progress", "line": "正在压缩上下文"}
-                elif kind in {"auto_retry_start"}:
+                elif kind == "auto_retry_start":
                     yield "event", {"kind": "progress", "line": "正在重试模型请求"}
                 elif kind == "run_limit":
                     yield "event", {"kind": "progress", "line": "已达到本轮运行限制"}
-                elif kind == "agent_settled":
+                elif kind in {"agent_settled"}:
                     if self._turn is not None and not self._turn.done():
                         self._turn.set_result(event)
                     break
-                elif kind == "prompt_result" and event.get("agentInvoked") is False:
+                elif kind == "prompt_result" and not event.get("agentInvoked"):
                     if self._turn is not None and not self._turn.done():
                         self._turn.set_result(event)
                     break
 
-            if not self.conn.reader.done():
-                try:
+            if self.conn is not None and not self.conn.reader.done():
+                with contextlib.suppress(RuntimeError, TimeoutError, ValueError):
                     state = await asyncio.wait_for(self.conn.request("get_state"), timeout=8)
                     self._bind_file(state)
-                except Exception:
-                    pass
             if self._assistant_text.strip():
                 yield "final", self._assistant_text.strip()
             yield "event", {"kind": "completed", "line": "回合完成"}
         finally:
             self._turn = None
             self.touch()
+
+    # ── 会话属性 ──────────────────────────────────────────────────────────────
 
     async def set_model(self, model: str) -> None:
         """切换当前会话模型，并记为最近使用。"""
@@ -473,8 +424,8 @@ class PirustService:
         conn = await self._connect()
         await conn.request("set_model", provider=provider, modelId=model_id)
         if self.thread is not None:
-            self.thread = history.update(self.thread.id, model=model)
-        models.remember(model, self.thread.thinking if self.thread else "")
+            self.thread = update(self.thread.id, model=model)
+        remember(model, self.thread.thinking if self.thread else "")
 
     async def set_thinking(self, level: str) -> None:
         """切换当前会话思考等级，并记为最近使用。"""
@@ -484,15 +435,13 @@ class PirustService:
             raise ValueError("当前模型不支持该思考等级")
         await conn.request("set_thinking_level", level=level)
         if self.thread is not None:
-            self.thread = history.update(self.thread.id, thinking=level)
-        models.remember(self.thread.model if self.thread else "", level)
+            self.thread = update(self.thread.id, thinking=level)
+        remember(self.thread.model if self.thread else "", level)
 
     async def interrupt(self) -> str:
         if self.conn is not None and self._turn is not None and not self._turn.done():
-            try:
+            with contextlib.suppress(RuntimeError, TimeoutError):
                 await self.conn.request("abort", timeout=8)
-            except Exception:
-                pass
             if not self._turn.done():
                 self._turn.set_result({"aborted": True})
             return "已停止当前回合"
@@ -503,12 +452,10 @@ class PirustService:
         if not clean:
             raise ValueError("会话名称不能为空")
         native = native_thread_id(thread_id)
-        self.thread = history.update(native, title=clean)
+        self.thread = update(native, title=clean)
         if self.conn is not None and not self.conn.reader.done():
-            try:
+            with contextlib.suppress(RuntimeError, TimeoutError):
                 await self.conn.request("set_session_name", name=clean, timeout=8)
-            except Exception:
-                pass
         return clean
 
     async def archive_thread(self, thread_id: str) -> str:
@@ -516,20 +463,20 @@ class PirustService:
         if self.conn is not None:
             await self.conn.close()
             self.conn = None
-        history.update(native, archived=1)
-        return provider_sid("pi-rust", native)
+        update(native, archived=1)
+        return provider_sid(PROVIDER, native)
 
     def token_usage_snapshot(self) -> dict[str, Any] | None:
         thread = self.thread
         if thread is None:
             return None
-        path = history.file_for_safe(thread)
+        path = file_for_safe(thread)
         if path is None:
             return None
-        usage = _usage_of(path)
+        usage = usage_of(path)
         if usage is None:
             return None
-        usage["context"] = _context_window(thread.model)
+        usage["context"] = context_window(thread.model)
         return usage
 
     def close(self) -> None:
@@ -546,7 +493,81 @@ class PirustService:
                 asyncio.run(conn.close())
 
 
-def _load_images(paths: list[str]) -> list[dict]:
+# ── 进程池 ────────────────────────────────────────────────────────────────────
+
+class RuntimePool:
+    """会话 → 客户端。超过上限或空闲太久就释放，页面关闭时整体清空。"""
+
+    def __init__(self, settings_for: Any = None, limit: int = MAX_PROCESSES,
+                 idle: float = IDLE_SECONDS) -> None:
+        self._settings_for = settings_for
+        self._limit = limit
+        self._idle = idle
+        self.items: dict[str, PirustService] = {}
+
+    def __contains__(self, sid: object) -> bool:
+        return sid in self.items
+
+    def get(self, sid: str) -> PirustService | None:
+        return self.items.get(sid)
+
+    def acquire(self, sid: str) -> PirustService:
+        """取该会话的客户端；已有则沿用它当前的工作目录与模型设置。"""
+        if self._settings_for is None:
+            raise RuntimeError("进程池还没有绑定设置来源")
+        self._evict()
+        service = self.items.get(sid)
+        settings = self._settings_for(sid)
+        if service is None:
+            while len(self.items) >= self._limit:
+                oldest = min(self.items.items(), key=lambda pair: pair[1].idle_seconds())
+                self.drop(oldest[0])
+            service = PirustService(settings)
+            self.items[sid] = service
+            return service
+        service.touch()
+        service.settings.cwd = settings.cwd
+        service.settings.model = settings.model
+        service.settings.thinking = settings.thinking
+        if settings.thread_id:
+            service.settings.thread_id = settings.thread_id
+        return service
+
+    def put(self, sid: str, service: PirustService) -> None:
+        self.items[sid] = service
+
+    def drop(self, sid: str) -> PirustService | None:
+        service = self.items.pop(sid, None)
+        if service is not None:
+            _close_quietly(service)
+        return service
+
+    def transfer(self, old_sid: str, new_sid: str) -> None:
+        if old_sid in self.items and new_sid not in self.items:
+            self.items[new_sid] = self.items.pop(old_sid)
+
+    def close(self) -> None:
+        for service in list(self.items.values()):
+            _close_quietly(service)
+        self.items.clear()
+
+    def _evict(self) -> None:
+        for sid, service in list(self.items.items()):
+            if service.idle_seconds() >= self._idle:
+                self.drop(sid)
+
+
+def _close_quietly(service: Any) -> None:
+    close = getattr(service, "close", None)
+    if not callable(close):
+        return
+    with contextlib.suppress(RuntimeError, OSError):
+        close()
+
+
+# ── 图片编码 ──────────────────────────────────────────────────────────────────
+
+def load_images(paths: list[str]) -> list[dict]:
     import base64
 
     mimes = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",

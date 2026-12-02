@@ -1,0 +1,443 @@
+"""状态层：一次浏览器会话的全部响应式状态、进程池与回合操作。
+
+约定：
+    - 所有 reactive.value 只在这里创建，事件层只能通过 wb.<字段> 访问；
+    - 回合的三段（开始 / 流式 / 收尾）都在这里，事件层只负责触发；
+    - 推送前端的六种动作集中在 push_renderer。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from shiny import Inputs, Outputs, Session, reactive, ui
+
+from .agent import PirustService, PirustSettings, RuntimePool, native_thread_id, provider_sid
+from .config import binary_problem, project_paths, projects, public_catalog, recent, resolve_model
+from .data import get as get_thread
+from .transcript import ChatRuntime, ThreadMeta
+
+
+def _int(value: object, default: int = 0) -> int:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass
+class Defaults:
+    """启动时算好的默认值，之后由用户操作覆盖。"""
+
+    cwd: str
+    model: str
+    thinking: str
+    thread_list_limit: int = 200
+
+
+def meta_from_summary(item: Any) -> ThreadMeta:
+    return ThreadMeta(
+        sid=item.thread_id,
+        title=item.title or item.preview or item.thread_id,
+        cwd=item.cwd,
+        source=item.source,
+        updated_at=item.updated_at,
+        parent_thread_id=item.parent_thread_id,
+        source_kind=item.source_kind,
+        provider=item.provider,
+    )
+
+
+class Workbench:
+    def __init__(self, input: Inputs, output: Outputs, session: Session,
+                 defaults: Defaults, thinking_options: list[str]) -> None:
+        self.input = input
+        self.output = output
+        self.session = session
+        self.defaults = defaults
+        self.thinking_options = thinking_options
+
+        self.runtime = ChatRuntime()
+        self.pool = RuntimePool(self.service_settings)
+        self.runtime.pool = self.pool
+
+        # ── 响应式状态 ────────────────────────────────────────────────────────
+        self.project_cwd = reactive.value(defaults.cwd)
+        self.thread_list = reactive.value([])
+        self.archived_list = reactive.value([])
+        self.active_sid = reactive.value("")
+        self.active_title = reactive.value("新会话")
+        self.search_open = reactive.value(False)
+        self.project_collapsed = reactive.value(frozenset())
+        self.threads_expanded = reactive.value(False)
+        self.list_status = reactive.value("正在载入会话…")
+        self.threads_loading = reactive.value(True)
+        self.settings_open = reactive.value(False)
+        self.settings_status = reactive.value("")
+        self.provider_selected = reactive.value("")
+        self.provider_mode = reactive.value("browse")  # browse | create | edit
+        self.provider_pending = reactive.value("")
+        self.sidebar_revision = reactive.value(0)
+
+        self.control_values = {"model": defaults.model, "effort": defaults.thinking}
+
+    # ── 读值 ──────────────────────────────────────────────────────────────────
+
+    def read(self, value: reactive.Value[Any]) -> Any:
+        """在非响应式上下文里取值，避免打断 flush。"""
+        with reactive.isolate():
+            return value.get()
+
+    def read_input(self, input_id: str, default: str = "") -> str:
+        with reactive.isolate():
+            value = getattr(self.input, input_id)()
+        return str(value or default)
+
+    def touch_sidebar(self) -> None:
+        self.sidebar_revision.set(self.read(self.sidebar_revision) + 1)
+
+    # ── 会话列表 ──────────────────────────────────────────────────────────────
+
+    def refresh_threads(self) -> None:
+        items = PirustService.list_thread_summaries(limit=self.defaults.thread_list_limit)
+        archived = PirustService.list_archived()
+        metas = [meta_from_summary(i) for i in items]
+        archived_metas = [meta_from_summary(i) for i in archived]
+        self.thread_list.set(metas)
+        self.archived_list.set(archived_metas)
+        # 列表元数据回填运行时，切换会话时才能取到标题与工作目录
+        for meta in [*metas, *archived_metas]:
+            if meta.sid and meta.sid not in self.runtime.loaded_sessions:
+                self.runtime.set_meta(meta)
+        self.threads_loading.set(False)
+        self.list_status.set(
+            f"{len(items)} 个会话" + (f"，{len(archived)} 个已归档" if archived else "")
+        )
+
+    # ── 客户端 ────────────────────────────────────────────────────────────────
+
+    def projects(self) -> list[dict]:
+        """侧栏要显示的项目列表；只读配置，不缓存。"""
+        return projects()
+
+    def service_settings(self, sid: str) -> PirustSettings:
+        meta = self.runtime.thread_meta.get(sid)
+        cwd = meta.cwd if meta and meta.cwd else self.read(self.project_cwd)
+        return PirustSettings(
+            cwd=str(Path(cwd)),
+            model=self.read_input("model", self.control_values["model"]),
+            thinking=self.read_input("effort", self.control_values["effort"]),
+            thread_id="" if sid.startswith("draft:") else sid,
+        )
+
+    def service(self, sid: str) -> PirustService:
+        return self.pool.acquire(sid)
+
+    async def call(self, service: Any, method: str, *args: Any) -> Any:
+        function = getattr(service, method)
+        if inspect.iscoroutinefunction(function):
+            return await function(*args)
+        return await asyncio.to_thread(function, *args)
+
+    def snapshot_for(self, sid: str) -> dict[str, Any] | None:
+        """只在该 sid 上取用量，不读响应式，可在后台线程里调用。"""
+        if not sid or sid.startswith("draft:"):
+            return None
+        service = self.pool.get(sid)
+        snapshot = service.token_usage_snapshot() if service is not None else None
+        if snapshot is None:
+            snapshot = PirustService.read_thread_token_usage(sid)
+        return snapshot
+
+    # ── 推送 ──────────────────────────────────────────────────────────────────
+
+    async def push_renderer(self, op: str, *, sid: str = "", html_block: str = "", token: str = "",
+                            turn_id: str = "", placeholder_text: str = "") -> None:
+        await self.session.send_custom_message(
+            "nb_chat_renderer",
+            {
+                "op": op,
+                "sid": sid,
+                "html": html_block,
+                "token": token,
+                "turn_id": turn_id,
+                "host_id": "chat_renderer_host",
+                "placeholder_id": "chat_renderer_placeholder",
+                "placeholder_text": placeholder_text,
+            },
+        )
+
+    async def push_model_catalog(self) -> None:
+        items = [
+            {"key": f'{i["provider"]}/{i["id"]}', "name": i["name"],
+             "provider": i["provider"], "id": i["id"]}
+            for i in public_catalog()
+        ]
+        await self.session.send_custom_message("nb_model_catalog", {"items": items})
+
+    async def push_compose_state(self) -> None:
+        sid = self.read(self.active_sid)
+        await self.session.send_custom_message(
+            "nb_chat_compose",
+            {
+                "button_id": "chat_compose_action",
+                "generating": bool(sid and self.runtime.is_generating(sid)),
+                "waiting": False,
+                "connected": True,
+                "writable": True,
+                "has_thread": bool(sid),
+                "draft": bool(sid and sid.startswith("draft:")),
+            },
+        )
+        await self.push_context_usage(sid)
+
+    async def push_context_usage(self, sid: str) -> None:
+        label = ""
+        if sid and not sid.startswith("draft:"):
+            try:
+                snapshot = await asyncio.to_thread(self.snapshot_for, sid)
+            except (RuntimeError, OSError, ValueError):
+                snapshot = None
+            if snapshot:
+                used = _int(snapshot.get("used")) or _int(
+                    (snapshot.get("last") or {}).get("totalTokens"))
+                context = _int(snapshot.get("context"))
+                if context > 0 and used > 0:
+                    ratio = used / context * 100
+                    label = "<1%" if ratio < 1 else f"{min(100, round(ratio))}%"
+        await self.session.send_custom_message("nb_chat_compose_extra", {"context": label})
+
+    # ── 会话切换 ──────────────────────────────────────────────────────────────
+
+    async def activate(self, sid: str) -> None:
+        if not sid:
+            return
+        meta = self.runtime.thread_meta.get(sid)
+        if meta is not None:
+            self.active_title.set(meta.title)
+        elif not sid.startswith("draft:"):
+            with contextlib.suppress(ValueError, OSError):
+                self.active_title.set(get_thread(native_thread_id(sid)).title)
+        self.active_sid.set(sid)
+        if not sid.startswith("draft:"):
+            with contextlib.suppress(ValueError, OSError):
+                row = get_thread(native_thread_id(sid))
+                if row.cwd:
+                    self.project_cwd.set(row.cwd)
+                if row.model:
+                    ui.update_select("model", selected=row.model, session=self.session)
+                if row.thinking:
+                    ui.update_select("effort", selected=row.thinking, session=self.session)
+        await self.push_compose_state()
+        self.touch_sidebar()
+        if sid in self.runtime.loaded_sessions:
+            # 渲染器需要先见到分区再切换，否则 switch 会被忽略
+            await self.push_renderer("hydrate", sid=sid, html_block=self.runtime.session_html(sid))
+            await self.push_renderer("switch", sid=sid)
+            return
+        self.runtime.mark_loading(sid)
+        await self.push_renderer("switch", placeholder_text="正在载入会话…")
+        try:
+            if sid.startswith("draft:"):
+                html_block = self.runtime.load_history(sid, [])
+            else:
+                service = self.service(sid)
+                await self.call(service, "resume_thread", sid)
+                messages = await self.call(service, "read_thread_messages")
+                html_block = self.runtime.load_history(sid, messages)
+        except Exception as exc:  # 运行器异常种类多，这里统一降级为可读提示
+            self.runtime.unmark_loading(sid)
+            self.list_status.set(f"会话恢复失败：{exc}")
+            html_block = self.runtime.load_history(
+                sid, [{"role": "assistant", "content": f"会话恢复失败：{exc}"}]
+            )
+        await self.push_renderer("hydrate", sid=sid, html_block=html_block)
+        if self.read(self.active_sid) == sid:
+            await self.push_renderer("switch", sid=sid)
+        self.touch_sidebar()
+        await self.push_compose_state()
+
+    async def create_thread(self, target_cwd: str | None = None) -> str:
+        sid = f"draft:{uuid.uuid4().hex[:10]}"
+        title = "新会话"
+        cwd = target_cwd or self.read(self.project_cwd) or (
+            project_paths() or [str(self.defaults.cwd)])[0]
+        if target_cwd:
+            self.project_cwd.set(target_cwd)
+        meta = ThreadMeta(sid, title, cwd=cwd, source="draft", provider="pi-rust")
+        self.runtime.set_meta(meta)
+        self.runtime.message_cache[sid] = []
+        self.runtime.loaded_sessions.add(sid)
+        self.thread_list.set([meta, *self.read(self.thread_list)])
+        self.active_sid.set(sid)
+        self.active_title.set(title)
+        with contextlib.suppress(ValueError, RuntimeError):
+            ui.update_select("model", selected=resolve_model(""), session=self.session)
+            recent_thinking = recent()["thinking"]
+            if recent_thinking and recent_thinking in self.thinking_options:
+                ui.update_select("effort", selected=recent_thinking, session=self.session)
+        await self.push_renderer("hydrate", sid=sid, html_block="")
+        await self.push_renderer("switch", sid=sid)
+        await self.push_compose_state()
+        self.touch_sidebar()
+        return sid
+
+    async def promote_draft(self, sid: str) -> str:
+        if not sid.startswith("draft:"):
+            return sid
+        service = self.service(sid)
+        await self.call(service, "start")
+        real = service.settings.thread_id
+        if not real or real == sid:
+            return sid
+        meta = self.runtime.thread_meta.get(sid)
+        self.runtime.migrate_session(sid, real)
+        title = meta.title if meta else "新会话"
+        self.runtime.set_meta(ThreadMeta(real, title, cwd=self.read(self.project_cwd), provider="pi-rust"))
+        self.active_sid.set(real)
+        self.active_title.set(title)
+        self.runtime.unmark_loading(sid)
+        # 先移除空的草稿分区；切换由紧随其后的 activate 完成
+        await self.push_renderer("remove", sid=sid)
+        self.refresh_threads()
+        self.touch_sidebar()
+        return real
+
+    # ── 回合 ──────────────────────────────────────────────────────────────────
+
+    async def start_turn(self, sid: str, text: str, attachments: list[dict]) -> None:
+        sid = await self.promote_draft(sid)
+        await self.activate(sid)
+        turn_id = uuid.uuid4().hex[:8]
+        display_text = text
+        if attachments:
+            names = "、".join(a["name"] for a in attachments)
+            display_text = f"{text}\n\n[附件：{names}]" if text else f"[附件：{names}]"
+        user_html = self.runtime.append_user_message(sid, display_text, turn_id)
+        await self.push_renderer("append", sid=sid, html_block=user_html)
+        if self.runtime.thread_title(sid) in {"新会话", "New thread"}:
+            title = " ".join(text.split())[:48] or "附件会话"
+            meta = self.runtime.thread_meta.get(sid) or ThreadMeta(
+                sid, title, cwd=self.read(self.project_cwd), provider="pi-rust")
+            self.runtime.set_meta(ThreadMeta(sid, title, cwd=meta.cwd, source="pi-rust", provider="pi-rust"))
+            self.active_title.set(title)
+            service = self.pool.get(sid)
+            if service is not None:
+                with contextlib.suppress(ValueError, RuntimeError, OSError):
+                    await self.call(service, "rename_thread", sid, title)
+        self.runtime.mark_generating(sid)
+        await self.push_compose_state()
+        self.touch_sidebar()
+        task = asyncio.create_task(self.run_turn(sid, text, turn_id, attachments))
+        self.runtime.task_cache[sid] = task
+
+    async def run_turn(self, sid: str, text: str, turn_id: str, attachments: list[dict]) -> None:
+        service = self.service(sid)
+        finalized = False
+
+        async def finish(done_sid: str) -> None:
+            self.runtime.settle_process(done_sid, turn_id)
+            self.runtime.unmark_generating(done_sid)
+            await self.push_compose_state()
+            self.touch_sidebar()
+
+        try:
+            self.runtime.append_process_event(sid, turn_id, "progress", "pi-rust 回合开始", "pi-rust")
+            await self.push_renderer("hydrate", sid=sid, html_block=self.runtime.session_html(sid))
+            image_paths = [a["path"] for a in attachments if a.get("kind") == "image"]
+            file_paths = [a["path"] for a in attachments if a.get("kind") != "image"]
+            prompt = text
+            if file_paths:
+                prompt += "\n\n本轮上传的文件（按需读取）：\n" + "\n".join(f"- {p}" for p in file_paths)
+            answer_parts: list[str] = []
+            async for kind, item in service.stream_turn_items(prompt, image_paths):
+                current_sid = service.settings.thread_id or sid
+                if sid.startswith("draft:") and current_sid != sid:
+                    current_sid = sid
+                if kind == "event":
+                    event = item if isinstance(item, dict) else {"line": str(item)}
+                    line = str(event.get("line") or "").strip()
+                    event_kind = str(event.get("kind") or "progress")
+                    if event_kind == "completed":
+                        await finish(current_sid)
+                        continue
+                    if line:
+                        self.runtime.append_process_event(current_sid, turn_id, event_kind, line, "pi-rust")
+                        await self.push_renderer(
+                            "hydrate", sid=current_sid,
+                            html_block=self.runtime.session_html(current_sid))
+                    continue
+                if kind == "delta":
+                    token = str(item or "")
+                    if token:
+                        answer_parts.append(token)
+                        self.runtime.append_assistant_token(current_sid, token, turn_id)
+                        await self.push_renderer("token", sid=current_sid, token=token, turn_id=turn_id)
+                    continue
+                if kind == "final":
+                    content = str(item or "")
+                    if content:
+                        final_html = self.runtime.finalize_assistant(current_sid, content, turn_id)
+                        await self.push_renderer("finalize", sid=current_sid, html_block=final_html)
+                        finalized = True
+                        await finish(current_sid)
+                    continue
+
+            answer = "".join(answer_parts).strip()
+            if answer and not finalized:
+                final_html = self.runtime.finalize_assistant(sid, answer, turn_id)
+                await self.push_renderer("finalize", sid=sid, html_block=final_html)
+            await finish(sid)
+            await self.push_renderer("hydrate", sid=sid, html_block=self.runtime.session_html(sid))
+            if not sid.startswith("draft:"):
+                self.refresh_threads()
+                self.touch_sidebar()
+            self.list_status.set(f"已完成：{self.runtime.thread_title(sid)}")
+        except asyncio.CancelledError:
+            # 用户点了停止或页面关闭：先把界面收尾，再把取消传上去
+            await self._settle_stop(sid, turn_id)
+            raise
+        except Exception as exc:  # 运行器抛出的种类很多，统一转成回合失败提示
+            final_html = self.runtime.finalize_assistant(sid, f"回合失败：{exc}", turn_id)
+            await self.push_renderer("finalize", sid=sid, html_block=final_html)
+            self.list_status.set(f"回合失败：{exc}")
+        finally:
+            await finish(sid)
+
+    async def _settle_stop(self, sid: str, turn_id: str) -> None:
+        self.runtime.settle_process(sid, turn_id)
+        final_html = self.runtime.finalize_assistant(sid, "已停止。", turn_id)
+        await self.push_renderer("finalize", sid=sid, html_block=final_html)
+        self.list_status.set(f"已停止：{self.runtime.thread_title(sid)}")
+
+    # ── 启动与收尾 ────────────────────────────────────────────────────────────
+
+    async def boot(self) -> None:
+        with contextlib.suppress(RuntimeError, ValueError):
+            await self.push_model_catalog()
+        try:
+            self.refresh_threads()
+        except (ValueError, OSError) as exc:
+            self.list_status.set(f"读取会话失败：{exc}")
+        hint = binary_problem()
+        if hint:
+            self.list_status.set(hint)
+        self.touch_sidebar()
+
+    def close(self) -> None:
+        for task in list(self.runtime.task_cache.values()):
+            if hasattr(task, "cancel") and not task.done():
+                task.cancel()
+        self.pool.close()
+        self.runtime.close_all()
+
+    # 便于事件层引用
+    @staticmethod
+    def provider_sid(provider: str, native_id: str) -> str:
+        return provider_sid(provider, native_id)

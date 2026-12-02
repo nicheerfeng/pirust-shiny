@@ -1,3 +1,10 @@
+"""数据层：会话索引、pi-rust 原生存档、附件与用量。
+
+会话有两份事实：
+    sqlite 索引 runtime-data/threads.sqlite3   标题、工作目录、模型、归档
+    原生 JSONL  runtime-data/sessions/<id>/    消息与分支，由 pi-rust 写入，本层只读与新分支发布
+"""
+
 from __future__ import annotations
 
 import json
@@ -6,18 +13,44 @@ import sqlite3
 import stat
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import Any, BinaryIO, Iterator
 from uuid import UUID, uuid4
 
-from pirust_config import ATTACHMENTS, DATA, MAX_FRAME, SESSIONS
+from .kernel import ATTACHMENTS, DATA, MAX_FILE, MAX_FRAME, MAX_IMAGE, SESSIONS
 
 PAGE = 35
+
+
+def _int(value: object, default: int = 0) -> int:
+    """存档里的数字可能是字符串或缺失，统一在这里兜底。"""
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _json_object(text: bytes | str) -> dict | None:
+    try:
+        value = json.loads(text)
+    except (ValueError, UnicodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _size_of(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
 UPLOAD_NOTE = "\n\n本轮上传文件（按需读取）：\n"
 ChainEntry = tuple[str, int, bool]
 
+# ── 会话索引 ──────────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
 class Thread:
@@ -63,12 +96,16 @@ def create(cwd: Path, model: str, thinking: str) -> Thread:
 
 
 def insert_thread(connection: sqlite3.Connection, thread: Thread) -> None:
-    connection.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)", tuple(asdict(thread).values()))
+    connection.execute(
+        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        tuple(asdict(thread).values()),
+    )
 
 
 def threads() -> list[Thread]:
     with database() as connection:
-        return [Thread(**row) for row in connection.execute("SELECT * FROM threads ORDER BY updated DESC LIMIT 500")]
+        return [Thread(**row) for row in
+                connection.execute("SELECT * FROM threads ORDER BY updated DESC LIMIT 500")]
 
 
 def get(identity: str) -> Thread:
@@ -79,15 +116,26 @@ def get(identity: str) -> Thread:
     return Thread(**row)
 
 
+_UPDATABLE = {"title", "model", "thinking", "file", "archived"}
 def update(identity: str, **fields) -> Thread:
-    if not fields.keys() <= {"title", "model", "thinking", "file", "archived"}:
+    """只允许修改白名单字段；整行回写，不拼接列名。"""
+    if not fields.keys() <= _UPDATABLE:
         raise ValueError("无效的会话属性")
-    fields["updated"] = time.time()
-    updates = ", ".join(f"{key} = ?" for key in fields)
+    current = get(identity)
+    merged = replace(current, updated=time.time(), **fields)
     with database() as connection:
-        connection.execute(f"UPDATE threads SET {updates} WHERE id = ?", (*fields.values(), identity))
-    return get(identity)
+        connection.execute(
+            "UPDATE threads SET"
+            " title = ?, cwd = ?, model = ?, thinking = ?,"
+            " file = ?, archived = ?, updated = ?"
+            " WHERE id = ?",
+            (merged.title, merged.cwd, merged.model, merged.thinking,
+             merged.file, merged.archived, merged.updated, identity),
+        )
+    return merged
 
+
+# ── 原生存档 ──────────────────────────────────────────────────────────────────
 
 def directory(thread: Thread) -> Path:
     if str(UUID(thread.id)) != thread.id:
@@ -107,8 +155,8 @@ def checked_file(thread: Thread, path: Path) -> Path:
     if getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError("Pi Rust 存档不能是链接")
     with path.open("rb") as handle:
-        header = json.loads(handle.readline(65536))
-    if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != thread.id:
+        header = _json_object(handle.readline(65536))
+    if header is None or header.get("type") != "session" or header.get("id") != thread.id:
         raise ValueError("原生会话标识不匹配")
     if Path(header.get("cwd") or "").resolve() != Path(thread.cwd).resolve():
         raise ValueError("原生会话的工作目录不匹配")
@@ -127,11 +175,26 @@ def file_for(thread: Thread) -> Path | None:
 
 
 def file_for_safe(thread: Thread) -> Path | None:
-    """file_for without raising — returns None on any error."""
+    """file_for 的不抛异常版本。"""
     try:
         return file_for(thread)
-    except Exception:
+    except (ValueError, OSError):
         return None
+
+
+def entries_of(path: Path) -> list[dict]:
+    out: list[dict] = []
+    with path.open("rb") as handle:
+        while line := handle.readline(MAX_FRAME + 1):
+            if len(line) > MAX_FRAME:
+                break
+            try:
+                entry = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(entry, dict) and entry.get("type") != "session":
+                out.append(entry)
+    return out
 
 
 def message_blocks(message: dict) -> tuple[str, str, list]:
@@ -171,8 +234,9 @@ def render_entry(entry: dict) -> list[dict]:
     text, thinking, tools = message_blocks(message)
     role = message.get("role")
     if role == "toolResult":
-        return [{"id": f'tool-{message.get("toolCallId", key)}', "kind": "tool", "title": message.get("toolName", "工具"),
-                 "output": text[:12000], "status": "error" if message.get("isError") else "done"}]
+        return [{"id": f'tool-{message.get("toolCallId", key)}', "kind": "tool",
+                 "title": message.get("toolName", "工具"), "output": text[:12000],
+                 "status": "error" if message.get("isError") else "done"}]
     if role not in {"user", "assistant"}:
         return []
     if role == "user" and isinstance(message.get("content"), list):
@@ -190,6 +254,67 @@ def render_entry(entry: dict) -> list[dict]:
         cards.append({"id": f'tool-{tool.get("id", key)}', "kind": "tool", "title": tool.get("name", "工具"),
                       "arguments": compact_result(tool.get("arguments"), 5000)})
     return cards
+
+
+def message_items(message: dict) -> list[dict]:
+    """把存档消息转成界面用的消息条目。"""
+    role = str(message.get("role") or "")
+    if role not in {"user", "assistant"}:
+        return []
+    text, _, _ = message_blocks(message)
+    images: list[dict] = []
+    content = message.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "image":
+                images.append({"name": "图片", "kind": "image", "url": "", "path": ""})
+    if not text and not images:
+        return []
+    item: dict[str, Any] = {"role": role, "text": text or f"[{len(images)} 张图片]", "status": "done"}
+    if images:
+        item["attachments"] = images
+    return [item]
+
+
+def usage_of(path: Path) -> dict[str, Any] | None:
+    """读取当前分支的用量：最后一轮 + 累计。"""
+    last: dict[str, Any] | None = None
+    used = 0
+    inp = out = cache_read = cache_write = 0
+    for entry in entries_of(path):
+        message = entry.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        inp += _int(usage.get("input"))
+        out += _int(usage.get("output"))
+        cache_read += _int(usage.get("cacheRead"))
+        cache_write += _int(usage.get("cacheWrite"))
+        turn_input = _int(usage.get("input"))
+        turn_output = _int(usage.get("output"))
+        turn_cache = _int(usage.get("cacheRead")) + _int(usage.get("cacheWrite"))
+        last = {
+            "input": turn_input,
+            "output": turn_output,
+            "totalTokens": _int(usage.get("totalTokens")) or turn_input + turn_output,
+        }
+        if turn_input + turn_output + turn_cache:
+            used = turn_input + turn_cache + turn_output
+    if last is None:
+        return None
+    return {
+        "used": used,
+        "last": last,
+        "total": {
+            "input": inp,
+            "output": out,
+            "cacheRead": cache_read,
+            "cacheWrite": cache_write,
+            "totalTokens": inp + out,
+        },
+    }
 
 
 def active_chain(handle: BinaryIO, *, strict: bool = False) -> Iterator[ChainEntry]:
@@ -252,7 +377,10 @@ def history(thread: Thread, before: int | None = None) -> tuple[list[dict], int 
         projection: dict[str, dict] = {}
         for offset in reversed(active[:PAGE]):
             handle.seek(offset)
-            for card in render_entry(json.loads(handle.readline(MAX_FRAME + 1))):
+            record = _json_object(handle.readline(MAX_FRAME + 1))
+            if record is None:
+                continue
+            for card in render_entry(record):
                 projection.setdefault(card["id"], {}).update(card)
     return list(projection.values()), active[PAGE - 1] if len(active) > PAGE else None
 
@@ -290,7 +418,9 @@ def fork(thread: Thread, entry_id: str | None = None) -> tuple[Thread, str | Non
     with source.open("rb") as original:
         if os.fstat(original.fileno()).st_size > 128 * 1024 * 1024:
             raise ValueError("原生存档超过 128 MiB，无法分叉")
-        header = json.loads(original.readline(65536))
+        header = _json_object(original.readline(65536))
+        if header is None:
+            raise ValueError("原生存档缺少会话头")
         chain = list(active_chain(original, strict=True))
         chain.reverse()
         if not chain:
@@ -306,9 +436,9 @@ def before_prompt(handle: BinaryIO, chain: list[ChainEntry], entry_id: str) -> t
         if identity != entry_id:
             continue
         handle.seek(offset)
-        entry = json.loads(handle.readline(MAX_FRAME + 1))
-        message = entry.get("message")
-        if entry.get("type") == "message" and isinstance(message, dict) and message.get("role") == "user":
+        entry = _json_object(handle.readline(MAX_FRAME + 1))
+        message = (entry or {}).get("message")
+        if entry is not None and entry.get("type") == "message" and isinstance(message, dict) and message.get("role") == "user":
             text, _, _ = message_blocks(message)
             draft, separator, references = text.rpartition(UPLOAD_NOTE)
             if separator and all(is_attachment_reference(line) for line in references.split("\n")):
@@ -346,3 +476,63 @@ def publish_fork(thread: Thread, source: Path, original: BinaryIO, header: dict,
         temporary.rename(destination)
         checked_file(branch, destination)
     return branch
+
+
+# ── 附件 ──────────────────────────────────────────────────────────────────────
+
+IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+FILE_TYPES = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
+    ".toml", ".pdf", ".xlsx", ".docx", ".py", ".r", ".sql", ".log",
+}
+
+
+def image_matches(path: Path, kind: str) -> bool:
+    """按文件头判断图片内容与扩展名是否一致。"""
+    with path.open("rb") as handle:
+        header = handle.read(16)
+    if kind == "image/png":
+        return header.startswith(b"\x89PNG\r\n\x1a\n")
+    if kind == "image/jpeg":
+        return header.startswith(b"\xff\xd8\xff")
+    if kind == "image/gif":
+        return header.startswith((b"GIF87a", b"GIF89a"))
+    return header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+
+
+def validate_attachment(path: Path, suffix: str) -> bool:
+    """返回是否是图片；不合法时抛 ValueError。"""
+    image_kind = IMAGE_TYPES.get(suffix)
+    if not image_kind and suffix not in FILE_TYPES:
+        raise ValueError(f"不支持的附件格式 {suffix or '（无扩展名）'}")
+    size = _size_of(path)
+    limit = MAX_IMAGE if image_kind else MAX_FILE
+    if size > limit:
+        raise ValueError(f"附件超过 {limit // (1024 * 1024)} MiB 上限")
+    if image_kind and not image_matches(path, image_kind):
+        raise ValueError("图片内容与扩展名不符")
+    return bool(image_kind)
+
+
+def store_uploads(thread_key: str, uploads: list[dict]) -> list[dict]:
+    """把浏览器上传的临时文件落盘到该会话的附件目录。"""
+    safe_key = "".join(c if c.isalnum() or c in "-_" else "_" for c in thread_key)[:80] or "thread"
+    target_dir = ATTACHMENTS / safe_key
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out: list[dict] = []
+    for upload in uploads:
+        source = Path(upload["datapath"])
+        name = Path(str(upload.get("name") or "file")).name[:200]
+        suffix = Path(name).suffix.lower()
+        is_image = validate_attachment(source, suffix)
+        dest = target_dir / f"{uuid4().hex}{suffix}"
+        dest.write_bytes(source.read_bytes())
+        out.append({"name": name, "path": str(dest), "kind": "image" if is_image else "file"})
+    return out
