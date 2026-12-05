@@ -1,12 +1,11 @@
 """配置层：平台与运行器、模型服务商、项目、偏好、密钥。
 
-全部是"用户可改、程序只读"的事实，没有会话状态，也没有界面。
-数据源只有两个文件：runtime-data/settings.json 与 profiles/default/models.json。
+全部是“用户可改、程序只读”的事实，没有会话状态，也没有界面。
+数据源只有两个文件：data/pi_rust_agent/settings.json 与 profiles/default/models.json。
 """
 
 from __future__ import annotations
 
-import json
 import os
 import platform
 from copy import deepcopy
@@ -15,22 +14,24 @@ from urllib.parse import urlsplit
 
 from .kernel import (
     BIN_ROOT,
+    DEFAULT_CWD,
     DEFAULTS,
     MODEL_PROTOCOLS,
     MODELS,
+    SYSTEM_BINARY_DIRS,
+    SYSTEM_PROMPT_FILE,
     VERSION,
+    WORKSPACE,
     read_object,
     save_object,
     workspace_path,
 )
 
 # ── 读取缓存 ──────────────────────────────────────────────────────────────────
-# 设置面板每次重绘都会问到配置与运行器；这里按文件（目录）mtime 缓存，
-# 渲染期只读内存，写入后 mtime 变化会自动失效。
 
 _documents: dict[Path, tuple[int, dict]] = {}
-_runners: tuple[int, list[dict]] | None = None
-_binary: tuple[tuple[str, int], Path] | None = None
+_runners: tuple[tuple[int, ...], list[dict]] | None = None
+_binary: tuple[tuple[str, tuple[int, ...]], Path] | None = None
 
 
 def _stamp(path: Path) -> int:
@@ -38,6 +39,10 @@ def _stamp(path: Path) -> int:
         return path.stat().st_mtime_ns
     except OSError:
         return 0
+
+
+def _binary_dir_stamps() -> tuple[int, ...]:
+    return tuple(_stamp(directory) for directory in (BIN_ROOT, *SYSTEM_BINARY_DIRS))
 
 
 def _document(path: Path) -> dict:
@@ -54,7 +59,6 @@ THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 # ── 平台与运行器 ──────────────────────────────────────────────────────────────
 
-# 上游 yannelli/pi-rust 发布的目标三元组
 _TARGETS = {
     ("Windows", "AMD64"): "x86_64-pc-windows-msvc",
     ("Windows", "ARM64"): "aarch64-pc-windows-msvc",
@@ -65,7 +69,6 @@ _TARGETS = {
     ("Darwin", "arm64"): "aarch64-apple-darwin",
 }
 
-# 目标三元组 → 它能在哪个系统上运行
 _TARGET_OS = {
     "pc-windows": "Windows",
     "linux": "Linux",
@@ -96,17 +99,10 @@ def discovers_on_host(target: str | None) -> bool:
     return bool(target) and target_os(target) == platform.system()
 
 
-def discover_runners() -> list[dict]:
-    """扫描 pi-rust/bin，返回可选运行器列表（按目标三元组排序）。"""
-    global _runners
-    stamp = _stamp(BIN_ROOT)
-    if _runners is not None and _runners[0] == stamp:
-        return [dict(item) for item in _runners[1]]
-    found: list[dict] = []
-    if not BIN_ROOT.is_dir():
-        _runners = (stamp, found)
-        return found
-    for entry in sorted(BIN_ROOT.iterdir()):
+def _scan_runner_dir(root: Path, *, is_system: bool, seen_paths: set[str], seen_ids: set[str], found: list[dict]) -> None:
+    if not root.is_dir():
+        return
+    for entry in sorted(root.iterdir()):
         if entry.is_dir():
             binary = entry / ("pi.exe" if os.name == "nt" else "pi")
             if not binary.is_file():
@@ -114,27 +110,61 @@ def discover_runners() -> list[dict]:
             if not binary.is_file():
                 binary = entry / "pi"
             if binary.is_file():
+                key = str(binary.resolve()).casefold()
+                if key in seen_paths:
+                    continue
+                seen_paths.add(key)
+                runner_id = entry.name if entry.name not in seen_ids else f"{entry.name}@{root}"
+                seen_ids.add(runner_id)
+                label = f"{entry.name}（系统目录）" if is_system else entry.name
                 found.append(
                     {
-                        "id": entry.name,
+                        "id": runner_id,
                         "target": entry.name,
-                        "label": entry.name,
+                        "label": label,
                         "path": binary,
                         "matches_host": discovers_on_host(entry.name),
                     }
                 )
         elif entry.is_file() and entry.name in {"pi", "pi.exe"}:
+            key = str(entry.resolve()).casefold()
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
             target = PLATFORM_TARGET or "flat"
+            runner_id = f"sys:{target}" if is_system or target in seen_ids else target
+            seen_ids.add(runner_id)
+            suffix = "系统目录" if is_system else "bin 根目录"
             found.append(
                 {
-                    "id": target,
+                    "id": runner_id,
                     "target": target,
-                    "label": f"{target}（bin 根目录）",
+                    "label": f"{target}（{suffix}）",
                     "path": entry,
-                    "matches_host": True,
+                    "matches_host": entry.name == BINARY_NAME,
                 }
             )
-    return found
+
+
+def discover_runners() -> list[dict]:
+    """扫描 pi-rust/bin 与系统预装目录，返回可选运行器列表（按优先级与目标排序）。"""
+    global _runners
+    stamps = _binary_dir_stamps()
+    if _runners is not None and _runners[0] == stamps:
+        return [dict(item) for item in _runners[1]]
+    found: list[dict] = []
+    seen_paths: set[str] = set()
+    seen_ids: set[str] = set()
+    _scan_runner_dir(
+        BIN_ROOT, is_system=False, seen_paths=seen_paths, seen_ids=seen_ids, found=found
+    )
+    for sys_dir in SYSTEM_BINARY_DIRS:
+        if sys_dir.resolve() != BIN_ROOT.resolve():
+            _scan_runner_dir(
+                sys_dir, is_system=True, seen_paths=seen_paths, seen_ids=seen_ids, found=found
+            )
+    _runners = (stamps, found)
+    return [dict(item) for item in found]
 
 
 def runner_choice() -> str:
@@ -146,20 +176,11 @@ def runner_choice() -> str:
     return value if isinstance(value, str) else ""
 
 
-def save_runner_choice(value: str) -> None:
-    """保存运行器选择（空字符串 = 按当前平台自动），并刷新进程内解析结果。"""
-    data = _document(DEFAULTS)
-    if value:
-        data["runner"] = value
-    else:
-        data.pop("runner", None)
-    save_object(DEFAULTS, data)
-    global BINARY
-    BINARY = resolve_binary()
-
-
 def binary_candidates() -> list[Path]:
-    """按优先级列出可能的可执行文件：显式选择 → 平台子目录 → 扁平放置。"""
+    """按优先级列出可能的可执行文件：显式选择 → 内置平台目录 → 内置扁平 → 系统预装目录。
+
+    注意：绝不搜索全局 PATH，避免误命中 /opt/pi-agent/bin/pi（Node 版 pi）。
+    """
     paths: list[Path] = []
     chosen = runner_choice()
     if chosen:
@@ -169,24 +190,11 @@ def binary_candidates() -> list[Path]:
     if PLATFORM_TARGET:
         paths.append(BIN_ROOT / PLATFORM_TARGET / BINARY_NAME)
     paths.append(BIN_ROOT / BINARY_NAME)
+    for sys_dir in SYSTEM_BINARY_DIRS:
+        if PLATFORM_TARGET:
+            paths.append(sys_dir / PLATFORM_TARGET / BINARY_NAME)
+        paths.append(sys_dir / BINARY_NAME)
     return paths
-
-
-def resolve_binary() -> Path:
-    """返回实际存在的运行器路径；都不存在时返回首选路径，便于提示缺失。"""
-    global _binary
-    chosen = runner_choice()
-    stamp = _stamp(BIN_ROOT)
-    if _binary is not None and _binary[0] == (chosen, stamp):
-        return _binary[1]
-    candidates = binary_candidates()
-    found = next((path for path in candidates if path.is_file()), candidates[0])
-    _binary = ((chosen, stamp), found)
-    return found
-
-
-def binary_available() -> bool:
-    return BINARY.is_file()
 
 
 def _is_executable(path: Path) -> bool:
@@ -196,10 +204,43 @@ def _is_executable(path: Path) -> bool:
         return False
 
 
+def _ensure_executable(path: Path) -> bool:
+    """POSIX 下尝试自动为存在的二进制补全可执行权限。"""
+    if os.name == "nt":
+        return True
+    if _is_executable(path):
+        return True
+    try:
+        mode = path.stat().st_mode
+        os.chmod(path, mode | 0o111)
+    except OSError:
+        return _is_executable(path)
+    return _is_executable(path)
+
+
+def resolve_binary() -> Path:
+    """返回实际存在的运行器路径；都不存在时返回首选路径，便于提示缺失。"""
+    global _binary
+    chosen = runner_choice()
+    stamps = _binary_dir_stamps()
+    if _binary is not None and _binary[0] == (chosen, stamps):
+        return _binary[1]
+    candidates = binary_candidates()
+    found = next((path for path in candidates if path.is_file()), candidates[0])
+    if found.is_file():
+        _ensure_executable(found)
+    _binary = ((chosen, stamps), found)
+    return found
+
+
+def binary_available() -> bool:
+    return resolve_binary().is_file()
+
+
 def binary_problem() -> str | None:
     """给出缺失、不可执行或平台不匹配的具体原因，正常时返回 None。"""
     chosen = runner_choice()
-    path = BINARY
+    path = resolve_binary()
     runners = discover_runners()
     if chosen and not path.is_file():
         return f"选择的运行器不存在：{path}"
@@ -214,7 +255,7 @@ def binary_problem() -> str | None:
         return f"当前平台（{platform.system()} {platform.machine()}）没有对应的 pi-rust 发行包"
     if not path.is_file():
         return f"缺少运行器：{path}（可从 pi-rust {VERSION} 发行包解压后放到该位置）"
-    if os.name != "nt" and not _is_executable(path):
+    if os.name != "nt" and not _ensure_executable(path):
         return f"运行器没有执行权限：{path}（chmod +x 后重试）"
     return None
 
@@ -225,6 +266,8 @@ def describe_platform() -> str:
 
 # ── 模型服务商 ────────────────────────────────────────────────────────────────
 
+MAX_PROVIDER_MODELS = 200
+PROVIDER_EXTRA_FIELDS = ("compat", "headers", "authHeader")
 MODEL_FIELDS = {
     "id",
     "name",
@@ -238,6 +281,7 @@ MODEL_FIELDS = {
 }
 
 
+# 校验公共连接配置和组装完成的模型列表，保持运行器的存储格式。
 def normalize_provider(value: dict, key: str = "") -> dict:
     api = value.get("api")
     if api not in MODEL_PROTOCOLS:
@@ -254,8 +298,8 @@ def normalize_provider(value: dict, key: str = "") -> dict:
     ):
         raise ValueError("请输入不含凭据、查询参数或片段的服务地址")
     raw_models = value.get("models")
-    if not isinstance(raw_models, list) or not raw_models or len(raw_models) > 200:
-        raise ValueError("每个服务商应配置 1 至 200 个模型")
+    if not isinstance(raw_models, list) or not 1 <= len(raw_models) <= MAX_PROVIDER_MODELS:
+        raise ValueError(f"每个服务商应配置 1 至 {MAX_PROVIDER_MODELS} 个模型")
     models = []
     for item in raw_models:
         if (
@@ -274,6 +318,9 @@ def normalize_provider(value: dict, key: str = "") -> dict:
     if len({item["id"] for item in models}) != len(models):
         raise ValueError("同个服务商的模型标识不可重复")
     config = {"api": api, "baseUrl": address, "models": models}
+    for extra in PROVIDER_EXTRA_FIELDS:
+        if extra in value and value[extra] is not None:
+            config[extra] = deepcopy(value[extra])
     if key:
         if key.startswith("!") or any(char in key for char in "\r\n\0"):
             raise ValueError("密钥不得包含凭据命令或控制字符")
@@ -318,17 +365,21 @@ def catalog_options() -> dict[str, str]:
     }
 
 
+def _is_valid_provider_char(char: str) -> bool:
+    if char.isascii():
+        return char.isalnum() or char in "-_."
+    return "\u4e00" <= char <= "\u9fff" or "\u3400" <= char <= "\u4dbf"
+
+
+# 保存单个服务商，未提供新密钥时沿用原密钥。
 def save_provider(name: str, value: dict, new_key: str) -> None:
     if (
         not name
         or len(name) > 100
-        or not all(
-            char.isascii() and (char.isalnum() or char in "-_ .") for char in name
-        )
-        or " " in name
+        or not all(_is_valid_provider_char(char) for char in name)
     ):
-        raise ValueError("服务商标识仅支持英文字母、数字、点、下划线和短横线")
-    target = providers()
+        raise ValueError("服务商标识仅支持中文、英文字母、数字、点、下划线和短横线")
+    target = dict(providers())
     target[name] = normalize_provider(
         value, new_key or target.get(name, {}).get("apiKey", "")
     )
@@ -477,27 +528,51 @@ def projects() -> list[dict]:
                     "name": str(entry.get("name") or Path(path).name or path),
                 }
             )
-    if not items:
+    if not items and not isinstance(raw, list):
         legacy = str(data.get("cwd") or "").strip()
         if legacy:
             items = [{"path": legacy, "name": Path(legacy).name or legacy}]
     return items
 
 
-def _save_projects(items: list[dict]) -> None:
+def ensure_default_project(default_dir: Path | None = None) -> None:
+    """首次初始化时若尚未建立 projects 配置，则自动挂载默认项目目录（如 trade_agentic）。"""
     data = _document(DEFAULTS)
+    if "projects" in data or str(data.get("cwd") or "").strip():
+        return
+    target = default_dir or DEFAULT_CWD
+    try:
+        resolved = workspace_path(str(target))
+    except (ValueError, OSError):
+        try:
+            resolved = workspace_path(str(WORKSPACE))
+        except (ValueError, OSError):
+            return
+    try:
+        add_project(str(resolved), resolved.name or str(resolved))
+    except (ValueError, OSError):
+        pass
+
+
+# 写盘前复制配置，失败时不污染当前可见的项目顺序。
+def _save_projects(items: list[dict]) -> None:
+    data = dict(_document(DEFAULTS))
     data["projects"] = items
     data.pop("cwd", None)
     save_object(DEFAULTS, data)
 
 
 def add_project(raw_path: str, name: str = "") -> dict:
-    """挂载一个目录：路径必须存在，禁止指向运行数据目录，按绝对路径去重。"""
+    """挂载一个目录：路径必须存在且受工作区沙箱允许，按绝对路径去重。"""
     path = workspace_path(raw_path)
     items = projects()
     key = str(path).casefold()
     for item in items:
-        if str(Path(item["path"]).resolve()).casefold() == key:
+        try:
+            existing_key = str(Path(item["path"]).resolve()).casefold()
+        except OSError:
+            existing_key = str(item["path"]).casefold()
+        if existing_key == key:
             raise ValueError("该项目已在列表中")
     entry = {
         "path": str(path),
@@ -518,38 +593,15 @@ def remove_project(raw_path: str) -> None:
     _save_projects(remaining)
 
 
-def edit_project(raw_path: str, *, name: str | None = None, move: str = "") -> None:
+# 校验完整的挂载列表后仅保存顺序，不挪动文件或会话。
+def reorder_projects(paths: tuple[str, ...] | list[str]) -> None:
     items = projects()
-    key = Path(raw_path).resolve()
-    index = next(
-        (i for i, item in enumerate(items) if Path(item["path"]).resolve() == key), None
-    )
-    if index is None:
-        raise ValueError("项目不存在")
-    item = items[index]
-    if name is not None:
-        label = " ".join(name.split())[:80]
-        if not label:
-            raise ValueError("请输入项目名称")
-        item["name"] = label
-    if move == "pin":
-        items.insert(0, items.pop(index))
-    elif move == "up" and index > 0:
-        items[index - 1], items[index] = items[index], items[index - 1]
-    _save_projects(items)
-
-
-def reorder_project(source: str, before: str) -> None:
-    items = projects()
-    paths = [item["path"] for item in items]
-    if source not in paths or before not in paths:
-        raise ValueError("项目列表已变化")
-    if source == before:
-        return
-    project = items.pop(paths.index(source))
-    destination = next(i for i, item in enumerate(items) if item["path"] == before)
-    items.insert(destination, project)
-    _save_projects(items)
+    by_path = {item["path"]: item for item in items}
+    requested = set(paths)
+    if len(paths) != len(items) or len(requested) != len(paths) or requested != by_path.keys():
+        raise ValueError("项目列表已变化，请重新排序")
+    if list(paths) != list(by_path):
+        _save_projects([by_path[path] for path in paths])
 
 
 def _git_directory(path: Path) -> Path | None:
@@ -570,8 +622,9 @@ def _git_directory(path: Path) -> Path | None:
     return git_directory
 
 
+# 只给相邻的同仓库项目加分组标题，不改变已保存的列表顺序。
 def project_groups(items: list[dict]) -> list[tuple[str, list[dict]]]:
-    groups: dict[tuple[str, str], list[dict]] = {}
+    groups: list[tuple[tuple[str, str], list[dict]]] = []
     for item in items:
         path = Path(item["path"])
         repository = None
@@ -583,13 +636,16 @@ def project_groups(items: list[dict]) -> list[tuple[str, list[dict]]]:
         except (OSError, RuntimeError):
             repository = None
         key = ("repository", str(repository)) if repository else ("path", str(path))
-        groups.setdefault(key, []).append(item)
+        if groups and groups[-1][0] == key:
+            groups[-1][1].append(item)
+        else:
+            groups.append((key, [item]))
     return [
         (
             Path(value).parent.name if kind == "repository" and len(group) > 1 else "",
             group,
         )
-        for (kind, value), group in groups.items()
+        for (kind, value), group in groups
     ]
 
 
@@ -605,15 +661,61 @@ def appearance() -> dict[str, str]:
     }
 
 
-def save_appearance(density: str, font: str, language: str) -> None:
+# 一次保存运行器和外观，保留其他设置。
+def save_general_settings(runner: str, density: str, font: str, language: str) -> None:
     if (
         density not in {"normal", "compact"}
         or font not in {"normal", "large"}
         or language not in {"zh-Hans", "zh-Hant", "en"}
     ):
         raise ValueError("无效的外观设置")
-    settings = _document(DEFAULTS)
+    settings = dict(_document(DEFAULTS))
+    if runner:
+        settings["runner"] = runner
+    else:
+        settings.pop("runner", None)
     settings["appearance"] = {"density": density, "font": font, "language": language}
+    save_object(DEFAULTS, settings)
+    global BINARY
+    BINARY = resolve_binary()
+
+
+MAX_SYSTEM_PROMPT_CHARS = 100_000
+
+
+# 旧版的模式不再参与生效判断，原有提示词正文继续保留。
+def system_prompt() -> str:
+    raw = _document(DEFAULTS).get("systemPrompt")
+    content = raw.get("content") if isinstance(raw, dict) else None
+    return content if isinstance(content, str) else ""
+
+
+# 非空正文生成供运行器追加的文件；清空后仅使用默认提示词。
+def sync_system_prompt_file(content: str) -> Path | None:
+    if not content.strip():
+        SYSTEM_PROMPT_FILE.unlink(missing_ok=True)
+        return None
+    SYSTEM_PROMPT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    normalized = content.replace("\r\n", "\n")
+    try:
+        existing = SYSTEM_PROMPT_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = None
+    if existing != normalized:
+        SYSTEM_PROMPT_FILE.write_text(normalized, encoding="utf-8", newline="\n")
+    return SYSTEM_PROMPT_FILE
+
+
+# 只保存提示词正文，空白内容表示清除自定义提示词。
+def save_system_prompt(content: str) -> None:
+    text = content.replace("\r\n", "\n")
+    if "\0" in text:
+        raise ValueError("系统提示词不能包含空字符")
+    if len(text) > MAX_SYSTEM_PROMPT_CHARS:
+        raise ValueError(f"系统提示词不能超过 {MAX_SYSTEM_PROMPT_CHARS} 个字符")
+    settings = dict(_document(DEFAULTS))
+    settings["systemPrompt"] = {"content": text}
+    sync_system_prompt_file(text)
     save_object(DEFAULTS, settings)
 
 

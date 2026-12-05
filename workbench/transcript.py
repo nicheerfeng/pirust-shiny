@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent import RuntimePool
+from .icons import icon_svg_html
 
 _HTML_DOC_RE = re.compile(
     r"(?is)<\s*(?:!doctype|html|head|body|style|script|iframe|svg|canvas|meta|link)\b"
@@ -569,7 +570,7 @@ def _render_chat(entry: dict[str, Any]) -> str:
         copy_button = (
             '<button class="nb-msg-copy" type="button" title="Copy" aria-label="Copy message" '
             f'data-chat-copy="{html.escape(content, quote=True)}">'
-            '<i class="bi bi-copy"></i>'
+            f"{icon_svg_html('copy')}"
             "</button>"
         )
     return (

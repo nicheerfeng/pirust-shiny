@@ -1,33 +1,53 @@
-"""呈现层：页面骨架、侧栏、设置面板、输入区、系统对话框。
+"""呈现层：页面骨架、侧栏、设置面板、输入区、进程内目录选择器。
 
 只有两个出口：
-    build_app_ui(...)       整页结构
+    build_app_ui(...)       整页结构（含独立页面壳与离线资源）
     build_*_panel(state)    各分区，参数即数据，不读响应式
 
-这里不做任何业务判断，也不直接碰磁盘与进程。
+全部采用离线内联 SVG 图标（icons.py）与 --td-* 莫兰迪语义变量。
 """
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
+from htmltools import HTMLDependency
 from shiny import ui
 
-from .config import THINKING_LEVELS, project_groups
-from .kernel import ASSET_DIR
+from .config import MAX_PROVIDER_MODELS, THINKING_LEVELS, project_groups
+from .icons import pr_icon
+from .kernel import ASSET_DIR, MODEL_PROTOCOLS
 from .transcript import ChatRuntime, ThreadMeta
 
 TITLE = "选择项目目录"
 
 
-# ── 资源与控件 ────────────────────────────────────────────────────────────────
+# ── 资源依赖与控件 ────────────────────────────────────────────────────────────
+
+
+# 挂载工作台的离线本地资源，零外部 CDN 依赖。
+def _panel_dependency() -> HTMLDependency:
+    return HTMLDependency(
+        name="pirust-workbench",
+        version="2.0.0",
+        source={"subdir": str(ASSET_DIR)},
+        stylesheet=[
+            {"href": "tokens.css"},
+            {"href": "chat.css"},
+            {"href": "app.css"},
+            {"href": "settings.css"},
+            {"href": "workspace.css"},
+        ],
+        script=[
+            {"src": "marked.min.js"},
+            {"src": "chat_renderer.js"},
+            {"src": "workspace.js"},
+            {"src": "app.js"},
+        ],
+    )
 
 
 def localized(text: str, english: str, traditional: str) -> Any:
@@ -39,10 +59,6 @@ def localized(text: str, english: str, traditional: str) -> Any:
     )
 
 
-def read_asset(filename: str) -> str:
-    return (ASSET_DIR / filename).read_text(encoding="utf-8")
-
-
 def choices(values: list[str], empty_label: str | None = None) -> dict[str, str]:
     return {
         v: (empty_label if v == "" and empty_label is not None else v) for v in values
@@ -52,26 +68,21 @@ def choices(values: list[str], empty_label: str | None = None) -> dict[str, str]
 def wbtn(label: Any, event: str, *, kind: str = "primary", icon: str = "") -> Any:
     """统一按钮：primary / ghost / icon，全部走 wbtn 样式，不用框架默认按钮。"""
     return ui.tags.button(
-        (ui.tags.i(class_=icon) if icon else None),
+        (pr_icon(icon) if icon else None),
         label,
         type="button",
         class_=f"wbtn wbtn-{kind}",
-        onclick=f"Shiny.setInputValue('{event}', Math.random(), {{priority: 'event'}})",
+        onclick=f"Shiny.setInputValue({json.dumps(event)}, Math.random(), {{priority: 'event'}})",
     )
 
 
-def action_button(input_id: str, label: Any, class_name: str = "nb-modal-btn") -> Any:
+def action_button(input_id: str, label: Any, class_name: str = "pr-modal-btn") -> Any:
     return ui.tags.button(
         label,
         type="button",
         class_=class_name,
-        onclick=f"Shiny.setInputValue('{input_id}', Math.random(), {{priority: 'event'}})",
+        onclick=f"Shiny.setInputValue({json.dumps(input_id)}, Math.random(), {{priority: 'event'}})",
     )
-
-
-def wrap_desc(text: str, width: int = 20) -> str:
-    raw = str(text or "")
-    return "\n".join(raw[i : i + width] for i in range(0, len(raw), width))
 
 
 def settings_row(
@@ -140,15 +151,16 @@ def thread_row(
 ) -> Any:
     active = " active" if item.sid == active_sid else ""
 
-    def row_action(name: str, icon: str, title: str) -> Any:
+    def row_action(name: str, icon_name: str, title: str) -> Any:
+        payload = json.dumps({"sid": item.sid, "action": name})
         return ui.tags.button(
-            ui.tags.i(class_=icon),
+            pr_icon(icon_name),
             type="button",
             class_=f"thread-row-action thread-row-action-{name}",
             title=title,
             onclick=(
                 "event.stopPropagation();"
-                f"Shiny.setInputValue('thread_action', {{sid: '{item.sid}', action: '{name}'}}, {{priority: 'event'}})"
+                f"Shiny.setInputValue('pr_thread_action', {payload}, {{priority: 'event'}})"
             ),
         )
 
@@ -156,7 +168,7 @@ def thread_row(
         ui.div(
             ui.div(
                 ui.tags.img(
-                    src="pi-rust-logo.svg",
+                    src="ai-static/pi-rust-logo.svg",
                     alt="",
                     aria_hidden="true",
                     class_="thread-provider-icon",
@@ -166,22 +178,22 @@ def thread_row(
                 class_="thread-title",
             ),
             class_="thread-main",
-            onclick=f"Shiny.setInputValue('thread_select', '{item.sid}', {{priority: 'event'}})",
+            onclick=f"Shiny.setInputValue('pr_thread_select', {json.dumps(item.sid)}, {{priority: 'event'}})",
         ),
         ui.div(
             *(
                 (
-                    row_action("unarchive", "bi bi-arrow-counterclockwise", "恢复到项目"),
-                    row_action("export", "bi bi-box-arrow-down", "导出 Markdown"),
-                    row_action("export_json", "bi bi-filetype-json", "导出结构化会话"),
+                    row_action("unarchive", "arrow-counterclockwise", "恢复到项目"),
+                    row_action("export", "box-arrow-down", "导出 Markdown"),
+                    row_action("export_json", "filetype-json", "导出结构化会话"),
                 )
                 if archived
                 else (
-                    row_action("rename", "bi bi-pencil", "重命名"),
-                    row_action("fork", "bi bi-git", "从末尾分叉"),
-                    row_action("export", "bi bi-box-arrow-down", "导出 Markdown"),
-                    row_action("export_json", "bi bi-filetype-json", "导出结构化会话"),
-                    row_action("archive", "bi bi-archive", "归档"),
+                    row_action("rename", "pencil", "重命名"),
+                    row_action("fork", "git", "从末尾分叉"),
+                    row_action("export", "box-arrow-down", "导出 Markdown"),
+                    row_action("export_json", "filetype-json", "导出结构化会话"),
+                    row_action("archive", "archive", "归档"),
                 )
             ),
             class_="thread-row-actions",
@@ -211,23 +223,56 @@ def thread_rows(
     return rows
 
 
+# 侧栏首行保留一个主操作，搜索按需展开，不再占据一整行。
+def sidebar_toolbar() -> Any:
+    return ui.div(
+        ui.span(localized("会话", "Sessions", "對話"), class_="side-toolbar-title"),
+        ui.tags.button(
+            pr_icon("plus-lg"),
+            localized("新会话", "New session", "新對話"),
+            id="pr_new_thread",
+            type="button",
+            class_="side-tool side-tool-primary",
+            onclick="Shiny.setInputValue('pr_new_thread', Math.random(), {priority: 'event'})",
+        ),
+        ui.tags.button(
+            pr_icon("search"),
+            id="pr_toggle_search",
+            type="button",
+            class_="side-tool side-tool-icon",
+            title="搜索会话",
+            aria_label="搜索会话",
+            aria_expanded="false",
+            aria_controls="pr_search_panel",
+            onclick="Shiny.setInputValue('pr_toggle_search', Math.random(), {priority: 'event'})",
+        ),
+        class_="side-toolbar",
+        role="group",
+        aria_label="会话操作",
+    )
+
+
+# 项目区动作固定在列表外，滚动时仍可刷新或添加项目。
 def sidebar_head() -> Any:
     return ui.div(
         localized("项目", "Projects", "專案"),
         ui.div(
             ui.tags.button(
-                ui.tags.i(class_="bi bi-arrow-clockwise"),
+                pr_icon("arrow-clockwise"),
+                id="pr_refresh_threads",
                 type="button",
-                class_="side-head-action",
-                title="刷新会话",
-                onclick="Shiny.setInputValue('refresh_threads', Math.random(), {priority: 'event'})",
+                class_="side-tool side-tool-icon",
+                title="刷新会话列表",
+                aria_label="刷新会话列表",
+                onclick="Shiny.setInputValue('pr_refresh_threads', Math.random(), {priority: 'event'})",
             ),
             ui.tags.button(
-                ui.tags.i(class_="bi bi-plus-lg"),
+                pr_icon("plus-lg"),
                 type="button",
-                class_="side-head-action",
+                class_="side-tool side-tool-icon",
                 title="添加项目",
-                onclick="Shiny.setInputValue('project_add_open', Math.random(), {priority: 'event'})",
+                aria_label="添加项目",
+                onclick="Shiny.setInputValue('pr_project_add_open', Math.random(), {priority: 'event'})",
             ),
             class_="side-head-actions",
         ),
@@ -235,6 +280,7 @@ def sidebar_head() -> Any:
     )
 
 
+# 排序只用手柄；删除按钮紧挨新建会话，确认在当前项目行内完成。
 def project_section(
     entry: dict,
     items: list[ThreadMeta],
@@ -243,6 +289,7 @@ def project_section(
     *,
     collapsed: bool,
     expanded: bool,
+    sortable: bool,
 ) -> Any:
     is_open = not collapsed
     rows: list[Any] = []
@@ -255,66 +302,78 @@ def project_section(
                 ui.tags.button(
                     "收起" if expanded else f"显示更多（{len(items) - 8}）",
                     class_="thread-more",
-                    onclick="Shiny.setInputValue('toggle_project_threads_more', Math.random(), {priority: 'event'})",
+                    onclick="Shiny.setInputValue('pr_toggle_project_threads_more', Math.random(), {priority: 'event'})",
                 )
             )
-    toggle = f"Shiny.setInputValue('toggle_project', {json.dumps(entry['path'])}, {{priority: 'event'}})"
+    toggle = f"Shiny.setInputValue('pr_toggle_project', {json.dumps(entry['path'])}, {{priority: 'event'}})"
     return ui.div(
         ui.div(
             ui.tags.button(
-                ui.tags.i(
-                    class_="bi bi-chevron-down" if is_open else "bi bi-chevron-right"
+                pr_icon("chevron-down" if is_open else "chevron-right", extra_class="project-caret"),
+                ui.span(
+                    pr_icon("folder2-open" if is_open else "folder2"),
+                    class_="folder-icon",
                 ),
-                type="button",
-                class_="project-caret",
-                onclick=toggle,
-            ),
-            ui.tags.button(
-                ui.span("📂", class_="folder-icon"),
                 ui.span(entry["name"], class_="folder-name"),
-                ui.span(str(len(items)), class_="folder-count"),
+                ui.span(str(len(items)), class_="folder-count") if items else None,
                 type="button",
                 class_="project-name-btn",
+                aria_expanded="true" if is_open else "false",
                 title=entry["path"],
                 onclick=toggle,
             ),
             ui.div(
                 ui.tags.button(
-                    ui.tags.i(class_="bi bi-plus-lg"),
+                    pr_icon("grip"),
+                    type="button",
+                    class_="project-action project-grip",
+                    data_pr_project_grip="",
+                    title="按住拖动排序，也可用 ↑ / ↓ 移动",
+                    aria_label=f"调整项目顺序：{entry['name']}（上下方向键）",
+                ) if sortable else None,
+                ui.tags.button(
+                    pr_icon("plus-lg"),
                     type="button",
                     class_="project-action",
                     title="在此项目新建会话",
+                    aria_label="在此项目新建会话",
                     onclick=(
-                        "Shiny.setInputValue('new_thread', "
+                        "Shiny.setInputValue('pr_new_thread', "
                         f"{{cwd: {json.dumps(entry['path'])}}}, {{priority: 'event'}})"
                     ),
                 ),
                 ui.tags.button(
-                    ui.tags.i(class_="bi bi-three-dots"),
-                    type="button",
-                    class_="project-action",
-                    title="项目名称与顺序",
-                    aria_label="项目名称与顺序",
-                    onclick=f"Shiny.setInputValue('project_edit', {json.dumps(entry['path'])}, {{priority: 'event'}})",
-                ),
-                ui.tags.button(
-                    ui.tags.i(class_="bi bi-x-lg"),
+                    pr_icon("trash3"),
                     type="button",
                     class_="project-action is-danger",
-                    title="从列表移除（不删除磁盘文件）",
-                    onclick=(
-                        "Shiny.setInputValue('project_remove', "
-                        f"{json.dumps(entry['path'])}, {{priority: 'event'}})"
-                    ),
+                    title="删除项目（仅移除挂载）",
+                    aria_label=f"删除项目：{entry['name']}",
+                    aria_expanded="false",
+                    data_pr_project_remove="open",
                 ),
                 class_="project-actions",
             ),
             class_="folder-row",
         ),
+        ui.div(
+            ui.span("仅移除挂载，保留文件和会话。"),
+            ui.div(
+                ui.tags.button(
+                    "取消", type="button", class_="side-tool", data_pr_project_remove="cancel",
+                ),
+                ui.tags.button(
+                    "确认删除", type="button", class_="side-tool is-danger", data_pr_project_remove="confirm",
+                ),
+                class_="project-remove-actions",
+            ),
+            class_="project-remove-confirm",
+            role="group",
+            aria_label=f"确认删除项目：{entry['name']}",
+            hidden=True,
+        ),
         ui.div(*rows, class_="thread-list") if rows else None,
         class_="side-section project-section",
         data_project_path=entry["path"],
-        draggable="true",
     )
 
 
@@ -323,19 +382,19 @@ def empty_projects() -> Any:
         ui.div("还没有项目", class_="side-empty-title"),
         ui.div("添加一个目录作为项目，会话按项目归类", class_="side-empty-desc"),
         ui.tags.button(
-            ui.tags.i(class_="bi bi-folder-plus"),
+            pr_icon("folder-plus"),
             ui.span("添加项目"),
             type="button",
             class_="side-empty-btn",
-            onclick="Shiny.setInputValue('project_add_open', Math.random(), {priority: 'event'})",
+            onclick="Shiny.setInputValue('pr_project_add_open', Math.random(), {priority: 'event'})",
         ),
         class_="side-empty",
     )
 
 
+# 加载时只替换列表内容，不重复渲染固定的项目工具栏。
 def sidebar_skeleton() -> Any:
     return ui.div(
-        sidebar_head(),
         ui.div(
             ui.div("正在载入会话", class_="thread-loading-label"),
             *[
@@ -352,6 +411,7 @@ def sidebar_skeleton() -> Any:
     )
 
 
+# 按挂载顺序显示未归档会话；已归档区只在正常浏览时传入。
 def build_sidebar(
     *,
     threads: list[ThreadMeta],
@@ -363,7 +423,6 @@ def build_sidebar(
     collapsed: frozenset[str] = frozenset(),
     expanded: bool = False,
     loading: bool = False,
-    scope: str = "active",
     hits: list[dict] | None = None,
 ) -> Any:
     """只显示挂在项目下的会话：移除项目即从界面消失。"""
@@ -388,7 +447,8 @@ def build_sidebar(
         buckets.setdefault(str(Path(item.cwd).resolve()).casefold(), []).append(item)
 
     sections = []
-    for group_name, entries in project_groups(list(mounted.values())) if scope != "archived" else []:
+    sortable = not keyword and len(mounted) > 1
+    for group_name, entries in project_groups(list(mounted.values())):
         rows = [
             project_section(
                 entry,
@@ -397,6 +457,7 @@ def build_sidebar(
                 runtime,
                 collapsed=entry["path"] in collapsed,
                 expanded=expanded,
+                sortable=sortable,
             )
             for entry in entries
         ]
@@ -432,19 +493,25 @@ def build_sidebar(
     archived_visible = [
         item
         for item in archived
-        if match(item) and str(Path(item.cwd).resolve()).casefold() in mounted
+        if item.cwd and str(Path(item.cwd).resolve()).casefold() in mounted
     ]
     if archived_visible:
         sections.append(
             ui.div(
                 ui.div(
-                    ui.span(f"已归档（{len(archived_visible)}）", class_="side-section-title"),
+                    ui.span(
+                        f"已归档（{len(archived_visible)}）", class_="side-section-title"
+                    ),
                     ui.span("悬停行可恢复", class_="side-section-hint"),
                     class_="side-section-head",
                 ),
                 ui.div(
                     *thread_rows(
-                        archived_visible, active_sid, runtime, placeholder=False, archived=True
+                        archived_visible,
+                        active_sid,
+                        runtime,
+                        placeholder=False,
+                        archived=True,
                     ),
                     class_="thread-list",
                 ),
@@ -453,7 +520,6 @@ def build_sidebar(
         )
 
     return ui.div(
-        sidebar_head(),
         ui.div(*sections, class_="side-sections"),
         class_="sidebar-scroll",
     )
@@ -471,18 +537,18 @@ def search_hit(hit: dict) -> Any:
         ),
         ui.div(str(hit.get("snippet") or ""), class_="search-hit-snippet"),
         class_="search-hit",
-        onclick=f"Shiny.setInputValue('search_jump', {payload}, {{priority: 'event'}})",
+        onclick=f"Shiny.setInputValue('pr_search_jump', {payload}, {{priority: 'event'}})",
     )
 
 
 def picker_row(entry: dict) -> Any:
     return ui.div(
-        ui.tags.i(class_="bi bi-folder2", **{"aria-hidden": "true"}),
+        pr_icon("folder2"),
         ui.span(str(entry.get("name") or "")),
         class_="picker-row",
         title=str(entry.get("path") or ""),
         onclick=(
-            "Shiny.setInputValue('picker_enter', "
+            "Shiny.setInputValue('pr_picker_enter', "
             f"{json.dumps(str(entry.get('path') or ''))}, {{priority: 'event'}})"
         ),
     )
@@ -501,13 +567,13 @@ def build_picker_panel(
     active = " active" if open else ""
     up_button = (
         ui.tags.button(
-            ui.tags.i(class_="bi bi-arrow-up"),
+            pr_icon("arrow-up"),
             type="button",
             class_="picker-icon-btn",
             title="上一级",
-            onclick="Shiny.setInputValue('picker_up', Math.random(), {priority: 'event'})",
+            onclick="Shiny.setInputValue('pr_picker_up', Math.random(), {priority: 'event'})",
         )
-        if parent or (os.name == "nt" and path)
+        if parent or (os.name == "nt" and path and len(drives) > 1)
         else None
     )
     drive_rows = (
@@ -531,18 +597,18 @@ def build_picker_panel(
                     class_="picker-title",
                 ),
                 ui.tags.button(
-                    ui.tags.i(class_="bi bi-x-lg"),
+                    pr_icon("x-lg"),
                     type="button",
                     class_="picker-icon-btn",
                     title="关闭",
-                    onclick="Shiny.setInputValue('picker_close', Math.random(), {priority: 'event'})",
+                    onclick="Shiny.setInputValue('pr_picker_close', Math.random(), {priority: 'event'})",
                 ),
                 class_="picker-head",
             ),
             ui.div(
                 up_button,
                 ui.input_text(
-                    "picker_path",
+                    "pr_picker_path",
                     None,
                     value=path,
                     placeholder="输入路径后回车或点「前往」",
@@ -551,7 +617,7 @@ def build_picker_panel(
                     localized("前往", "Go", "前往"),
                     type="button",
                     class_="picker-go",
-                    onclick="Shiny.setInputValue('picker_go', Math.random(), {priority: 'event'})",
+                    onclick="Shiny.setInputValue('pr_picker_go', Math.random(), {priority: 'event'})",
                 ),
                 class_="picker-pathbar",
             ),
@@ -564,13 +630,13 @@ def build_picker_panel(
                 class_="picker-list",
             ),
             ui.div(
-                ui.input_text("picker_new_name", None, placeholder="新文件夹名"),
+                ui.input_text("pr_picker_new_name", None, placeholder="新文件夹名"),
                 ui.tags.button(
-                    ui.tags.i(class_="bi bi-folder-plus"),
+                    pr_icon("folder-plus"),
                     type="button",
                     class_="picker-icon-btn",
                     title="在当前位置新建",
-                    onclick="Shiny.setInputValue('picker_mkdir', Math.random(), {priority: 'event'})",
+                    onclick="Shiny.setInputValue('pr_picker_mkdir', Math.random(), {priority: 'event'})",
                 ),
                 class_="picker-mkdir",
             ),
@@ -580,35 +646,30 @@ def build_picker_panel(
                 ui.tags.button(
                     "取消",
                     type="button",
-                    class_="nb-modal-btn",
-                    onclick="Shiny.setInputValue('picker_close', Math.random(), {priority: 'event'})",
+                    class_="pr-modal-btn",
+                    onclick="Shiny.setInputValue('pr_picker_close', Math.random(), {priority: 'event'})",
                 ),
                 ui.tags.button(
                     localized("选择此目录", "Select folder", "選擇此資料夾"),
                     type="button",
-                    class_="nb-modal-btn nb-modal-btn-primary",
-                    onclick="Shiny.setInputValue('picker_confirm', Math.random(), {priority: 'event'})",
+                    class_="pr-modal-btn pr-modal-btn-primary",
+                    onclick="Shiny.setInputValue('pr_picker_confirm', Math.random(), {priority: 'event'})",
                 ),
                 class_="picker-footer",
             ),
             class_="picker-sheet",
             onclick="event.stopPropagation()",
         ),
-        class_=f"nb-modal picker-panel{active}",
-        onclick="Shiny.setInputValue('picker_close', Math.random(), {priority: 'event'})",
+        class_=f"pr-modal picker-panel{active}",
+        onclick="Shiny.setInputValue('pr_picker_close', Math.random(), {priority: 'event'})",
     )
 
 
-def build_search_panel(*, open: bool, scope: str = "active") -> Any:
+# 仅提供未归档会话的搜索框，不再选择搜索范围。
+def build_search_panel(*, open: bool) -> Any:
     active = " active" if open else ""
     return ui.div(
-        ui.input_text("thread_search", None, placeholder="搜索标题与正文"),
-        ui.input_select(
-            "search_scope",
-            None,
-            choices={"active": "进行中", "all": "含已归档", "archived": "仅已归档"},
-            selected=scope,
-        ),
+        ui.input_text("pr_thread_search", "搜索未归档会话", placeholder="搜索未归档会话的标题或正文"),
         class_=f"search-panel{active}",
     )
 
@@ -632,198 +693,243 @@ def build_attachment_preview(uploads: list[dict]) -> Any:
 # ── 设置面板 ──────────────────────────────────────────────────────────────────
 
 
-def provider_actions(name: str, *, editing: bool = False) -> Any:
-    def icon(action: str, glyph: str, title: str, extra: str = "") -> Any:
-        return ui.tags.button(
-            ui.tags.i(class_=glyph),
-            type="button",
-            class_=f"wbtn wbtn-icon{extra}",
-            title=title,
-            aria_label=title,
-            onclick=(
-                "Shiny.setInputValue('provider_action', "
-                f"{{name: '{name}', action: '{action}'}}, {{priority: 'event'}})"
-            ),
-        )
-
-    if editing:
-        return ui.div(
-            icon("copy", "bi bi-clipboard", "复制地址"),
-            class_="provider-actions",
-        )
+# 单张模型卡：标题、标识副标题、复制/保存/删除按钮与模型 JSON 直编区。
+def provider_model_card(model: dict, *, can_delete: bool) -> Any:
+    model_id = str(model.get("id") or "")
+    display_name = str(model.get("name") or "") or model_id or "新模型"
     return ui.div(
-        icon("edit", "bi bi-pencil", "编辑"),
-        icon("copy", "bi bi-clipboard", "复制地址"),
-        icon("delete", "bi bi-trash3", "删除", " wbtn-danger"),
-        class_="provider-actions",
+        ui.div(
+            ui.div(
+                ui.div(display_name, class_="provider-card-title", data_pr_card_title=""),
+                ui.div(model_id or "填写下方 id", class_="provider-card-sub", data_pr_card_sub=""),
+                class_="provider-card-ident",
+            ),
+            ui.div(
+                ui.tags.button(
+                    pr_icon("copy"),
+                    type="button",
+                    class_="wbtn wbtn-icon",
+                    data_pr_model_op="copy",
+                    title="复制模型 JSON",
+                    aria_label=f"复制模型 {model_id}",
+                ),
+                ui.tags.button(
+                    pr_icon("floppy"),
+                    type="button",
+                    class_="wbtn wbtn-icon",
+                    data_pr_model_op="save",
+                    title="保存配置",
+                    aria_label=f"保存模型 {model_id}",
+                ),
+                ui.tags.button(
+                    pr_icon("trash3"),
+                    type="button",
+                    class_="wbtn wbtn-icon wbtn-danger",
+                    data_pr_model_op="delete",
+                    title="删除模型" if can_delete else "服务商至少保留一个模型",
+                    aria_label=f"删除模型 {model_id}",
+                    disabled=not can_delete,
+                ),
+                class_="provider-actions",
+            ),
+            class_="provider-card-head",
+        ),
+        ui.tags.textarea(
+            json.dumps(model, ensure_ascii=False, indent=2),
+            class_="form-control provider-json-box",
+            rows=11,
+            spellcheck="false",
+            aria_label=f"模型 {model_id} JSON 配置",
+            data_pr_model_json="",
+        ),
+        class_="provider-grid-card is-model",
     )
 
 
-def provider_card(name: str, config_of: dict, *, expanded: bool, editing: bool) -> Any:
-    """一张卡片两种面板：摘要行常驻，下面在「模型芯片」与「编辑表单」之间切换。"""
-    models_of = config_of.get("models") or []
-    chips = [str(m.get("id") or "") for m in models_of][:8]
-    extra = len(models_of) - len(chips)
-    has_key = bool(str(config_of.get("apiKey") or "").strip())
-    row = ui.div(
+# 公共配置卡（算作三列网格的第 1 张卡）：服务商标识、API Key 与公共连接 JSON。
+def provider_public_card(name: str, config_of: dict, *, is_new: bool = False) -> Any:
+    public_obj = (
+        {
+            "baseUrl": "https://api.example.com/v1",
+            "api": MODEL_PROTOCOLS[0],
+        }
+        if is_new
+        else {k: v for k, v in config_of.items() if k not in {"apiKey", "models"}}
+    )
+    title_node = (
+        ui.tags.input(
+            type="text",
+            class_="form-control provider-name-input",
+            placeholder="服务商标识（如 yyapi）",
+            aria_label="服务商标识",
+            spellcheck="false",
+            data_pr_field="name",
+        )
+        if is_new
+        else ui.span(name, class_="provider-card-title")
+    )
+    return ui.div(
+        ui.div(
+            ui.div(
+                ui.span("公共", class_="provider-card-badge"),
+                title_node,
+                class_="provider-card-ident-inline",
+            ),
+            ui.div(
+                ui.tags.button(
+                    pr_icon("floppy"),
+                    type="button",
+                    class_="wbtn wbtn-icon",
+                    data_pr_provider_op="save",
+                    title="保存服务商与全部模型",
+                    aria_label=f"保存服务商 {name}" if name else "保存新服务商",
+                ),
+                ui.tags.button(
+                    pr_icon("x-lg") if is_new else pr_icon("trash3"),
+                    type="button",
+                    class_="wbtn wbtn-icon" + ("" if is_new else " wbtn-danger"),
+                    data_pr_provider_op="cancel-new" if is_new else "delete",
+                    title="取消新建" if is_new else "删除服务商",
+                    aria_label="取消新建" if is_new else f"删除服务商 {name}",
+                ),
+                class_="provider-actions",
+            ),
+            class_="provider-card-head",
+        ),
+        ui.div(
+            ui.span("API Key", class_="provider-key-label"),
+            ui.tags.input(
+                type="password",
+                class_="form-control provider-key-input",
+                placeholder="sk-..." if is_new else "留空保留原密钥",
+                autocomplete="new-password",
+                aria_label="API Key",
+                data_pr_field="apiKey",
+            ),
+            ui.tags.button(
+                pr_icon("eye"),
+                type="button",
+                class_="wbtn wbtn-icon",
+                data_pr_provider_op="toggle-key",
+                title="显示或隐藏密钥",
+                aria_label="显示或隐藏密钥",
+                aria_pressed="false",
+            ),
+            class_="provider-key-row",
+        ),
+        ui.tags.textarea(
+            json.dumps(public_obj, ensure_ascii=False, indent=2),
+            class_="form-control provider-json-box",
+            rows=9,
+            spellcheck="false",
+            aria_label="服务商公共配置 JSON",
+            data_pr_public_json="",
+        ),
+        class_="provider-grid-card is-public",
+    )
+
+
+# 单个选定服务商的内容区：次级清单工具条 + 三列横向可滚卡片网格。
+def provider_pane(
+    name: str, config_of: dict, *, active: bool, is_new: bool = False
+) -> Any:
+    starter = {
+        "id": "",
+        "name": "",
+        "input": ["text"],
+        "reasoning": False,
+        "contextWindow": 128000,
+        "maxTokens": 8192,
+    }
+    models = [starter] if is_new else list(config_of.get("models") or [])
+    at_limit = len(models) >= MAX_PROVIDER_MODELS
+    return ui.div(
+        ui.div(
+            ui.span(
+                f"公共配置与模型清单 · {len(models)} 个模型",
+                class_="provider-meta",
+                data_pr_model_count="",
+            ),
+            ui.tags.button(
+                pr_icon("plus-lg"),
+                "新增模型",
+                type="button",
+                class_="wbtn wbtn-ghost",
+                data_pr_provider_op="add-model",
+                disabled=at_limit,
+                title=f"最多保存 {MAX_PROVIDER_MODELS} 个模型" if at_limit else None,
+            ),
+            class_="provider-subhead",
+        ),
+        ui.div(
+            ui.div(
+                provider_public_card(name, config_of, is_new=is_new),
+                *[
+                    provider_model_card(
+                        model,
+                        can_delete=is_new or len(models) > 1,
+                    )
+                    for model in models
+                ],
+                class_="provider-cards-grid",
+                data_pr_cards_grid="",
+            ),
+            class_="provider-cards-scroll",
+        ),
+        hidden=not active,
+        class_="provider-pane",
+        data_pr_provider=name,
+        data_pr_provider_new="" if is_new else None,
+    )
+
+
+# 模型设置页：顶栏 + 胶囊服务商切换条 + 单服务商三列卡片区。
+def provider_cards(providers: dict, expanded: str = "") -> Any:
+    active = expanded if expanded in providers else next(iter(providers), "")
+    tabs = [
         ui.tags.button(
-            ui.span(class_="provider-dot" + ("" if has_key else " is-muted")),
-            ui.span(name, class_="provider-name"),
-            ui.span(str(config_of.get("baseUrl") or ""), class_="provider-url"),
-            ui.span(str(config_of.get("api") or ""), class_="provider-api"),
-            ui.span(f"{len(models_of)} 个模型", class_="provider-count"),
-            ui.tags.i(
-                class_="bi bi-chevron-down provider-chevron", **{"aria-hidden": "true"}
-            ),
+            ui.span(name),
+            ui.span(str(len(cfg.get("models") or [])), class_="provider-tab-count"),
             type="button",
-            class_="provider-line",
-            aria_expanded="true" if expanded or editing else "false",
-            onclick=(
-                "Shiny.setInputValue('provider_open', "
-                f"'{name}', {{priority: 'event'}})"
-            ),
-        ),
-        provider_actions(name, editing=editing),
-        class_="provider-row",
-    )
-    chips_panel = ui.div(
-        ui.div(
-            ui.div(
-                *[ui.span(chip, class_="provider-chip") for chip in chips if chip],
-                (ui.span(f"+{extra}", class_="provider-chip is-more") if extra > 0 else None),
-                class_="provider-chips",
-            )
-            if chips
-            else ui.div("还没有模型", class_="provider-empty"),
-            class_="provider-body-inner",
-        ),
-        class_="provider-panel provider-chips-panel",
-    )
-    form_panel = (
-        ui.div(
-            ui.div(provider_form(name, config_of, is_new=False), class_="provider-body-inner"),
-            class_="provider-panel provider-form-panel",
+            class_="provider-tab" + (" is-active" if name == active else ""),
+            data_pr_tab=name,
         )
-        if editing
-        else None
+        for name, cfg in providers.items()
+    ]
+    new_tab = ui.tags.button(
+        ui.span("新建服务商"),
+        type="button",
+        class_="provider-tab" + (" is-active" if not providers else ""),
+        data_pr_tab="__new__",
+        hidden=bool(providers),
     )
-    classes = ["provider-card"]
-    if expanded or editing:
-        classes.append("is-open")
-    if editing:
-        classes.append("is-editing")
-    return ui.div(row, chips_panel, form_panel, class_=" ".join(classes))
-
-
-def provider_cards(providers: dict, editing: str = "", selected: str = "") -> Any:
     return ui.div(
         ui.div(
             ui.div(
-                ui.span(f"模型服务商（{len(providers)}）", class_="settings-block-title"),
-                ui.span("密钥只存在本机", class_="settings-block-desc"),
-                class_="settings-block-head-main",
+                ui.tags.h3(f"模型服务商（{len(providers)}）", class_="provider-page-title"),
+                ui.div("密钥只存在本机 · 每排 3 张卡片直编 JSON，保存后立即生效", class_="provider-meta"),
+                class_="provider-identity",
             ),
-            wbtn("添加服务商", "provider_new", kind="ghost", icon="bi bi-plus-lg"),
-            class_="settings-block-head",
+            ui.tags.button(
+                pr_icon("plus-lg"),
+                "添加服务商",
+                type="button",
+                class_="wbtn " + ("wbtn-ghost" if providers else "wbtn-primary"),
+                data_pr_provider_op="open-new",
+            ),
+            class_="provider-page-head",
         ),
+        ui.div(*tabs, new_tab, class_="provider-tabs"),
+        provider_pane("", {}, active=not providers, is_new=True),
         *[
-            provider_card(
-                name,
-                config_of,
-                expanded=name == selected,
-                editing=name == editing,
-            )
-            for name, config_of in providers.items()
+            provider_pane(name, cfg, active=name == active)
+            for name, cfg in providers.items()
         ],
-        ui.div("还没有配置服务商", class_="settings-empty") if not providers else None,
         class_="provider-list",
     )
 
 
-def provider_form(selected: str, draft: dict, *, is_new: bool) -> Any:
-    """服务商表单：只输出字段与操作行，卡片行仍在上方。"""
-    draft_models = draft.get("models") or [{"id": "模型标识"}]
-    return ui.div(
-        ui.div(
-            ui.div(
-                settings_row(
-                    "标识",
-                    None,
-                    description="字母、数字、点、下划线、短横线",
-                    children=ui.input_text(
-                        "provider_id", None, value=selected, placeholder="my-gateway"
-                    ),
-                ),
-                class_="settings-col",
-            ),
-            ui.div(
-                settings_row(
-                    "协议",
-                    ui.input_select(
-                        "provider_api",
-                        None,
-                        choices=[
-                            "openai-completions",
-                            "openai-responses",
-                            "anthropic-messages",
-                        ],
-                        selected=str(draft.get("api") or "openai-completions"),
-                    ),
-                ),
-                class_="settings-col",
-            ),
-            class_="settings-grid-2",
-        ),
-        ui.div(
-            ui.div(
-                settings_row(
-                    "服务地址",
-                    None,
-                    description="HTTP 地址为明文传输",
-                    children=ui.input_text(
-                        "provider_url",
-                        None,
-                        value=str(draft.get("baseUrl") or ""),
-                        placeholder="https://api.example.com/v1",
-                    ),
-                ),
-                class_="settings-col",
-            ),
-            ui.div(
-                settings_row(
-                    "密钥",
-                    None,
-                    description="留空则保留原密钥",
-                    children=ui.input_password("provider_key", None, placeholder="sk-..."),
-                ),
-                class_="settings-col",
-            ),
-            class_="settings-grid-2",
-        ),
-        settings_row(
-            "模型定义",
-            None,
-            description='JSON 数组，如 [{"id": "gpt-5", "contextWindow": 200000}]',
-            children=ui.div(
-                ui.input_text_area(
-                    "provider_models",
-                    None,
-                    value=json.dumps(draft_models, ensure_ascii=False, indent=2),
-                    rows=6,
-                    spellcheck="false",
-                ),
-                class_="settings-json",
-            ),
-        ),
-        ui.div(
-            wbtn("取消", "provider_cancel", kind="ghost"),
-            wbtn("保存", "save_provider", kind="primary"),
-            class_="provider-form-actions",
-        ),
-        class_="settings-card",
-    )
-
-
+# 通用页合并运行器与外观，保存提示单独更新以保留输入。
 def build_settings(
     *,
     open: bool,
@@ -833,15 +939,14 @@ def build_settings(
     runner_hint: str,
     platform_text: str,
     binary_name: str,
-    provider_selected: str,
-    provider_mode: str,
-    status: str,
-    section: str = "runner",
+    provider_expanded: str = "",
+    section: str = "general",
     appearance: dict[str, str] | None = None,
+    system_prompt: str = "",
 ) -> Any:
     appearance = appearance or {}
     active = " active" if open else ""
-    active_section = section if section in {"runner", "models", "appearance"} else "runner"
+    active_section = section if section in {"general", "models", "prompts"} else "general"
     runner_options = {"": "自动（按当前系统）"}
     for item in runners:
         suffix = "" if item["matches_host"] else " · 非本机平台"
@@ -853,6 +958,7 @@ def build_settings(
         else ui.span("就绪", class_="settings-pill is-ok")
     )
     runner_body = ui.div(
+        ui.tags.h3(localized("运行器", "Runtime", "執行器"), class_="settings-block-title mb-0"),
         ui.div(
             settings_row(
                 "当前平台",
@@ -862,14 +968,48 @@ def build_settings(
             settings_row(
                 "运行器",
                 ui.input_select(
-                    "settings_runner", None, choices=runner_options, selected=runner_selected
+                    "pr_settings_runner",
+                    None,
+                    choices=runner_options,
+                    selected=runner_selected,
                 ),
             ),
             settings_row(
-                "状态", runner_state, description=runner_hint or f"已加载 {binary_name}"
+                "状态",
+                runner_state,
+                description=runner_hint or f"已加载 {binary_name}",
+            ),
+            class_="settings-card",
+        ),
+        class_="settings-block",
+    )
+
+    prompts_body = ui.div(
+        ui.div(
+            settings_row(
+                localized("提示词内容", "Prompt content", "提示詞內容"),
+                description=localized(
+                    "保存后自动追加到运行器默认提示词；留空则仅使用默认提示词。",
+                    "Saved text is automatically appended to the runtime defaults. Leave it blank to use only the defaults.",
+                    "儲存後自動附加至執行器預設提示詞；留空則只使用預設提示詞。",
+                ),
+                children=ui.div(
+                    ui.input_text_area(
+                        "pr_system_prompt_content",
+                        None,
+                        value=system_prompt,
+                        rows=12,
+                        placeholder="例如：请始终使用简体中文回复；修改代码前先简要说明方案。",
+                    ),
+                    class_="settings-prompt",
+                ),
             ),
             ui.div(
-                wbtn("保存运行器", "save_defaults", kind="primary"),
+                wbtn(
+                    localized("保存系统提示词", "Save prompt", "儲存系統提示詞"),
+                    "pr_save_system_prompt",
+                    kind="primary",
+                ),
                 class_="settings-card-actions",
             ),
             class_="settings-card",
@@ -877,42 +1017,26 @@ def build_settings(
         class_="settings-stack",
     )
 
-    models_body = ui.div(
-        provider_cards(
-            providers,
-            provider_selected if provider_mode == "edit" else "",
-            provider_selected,
-        ),
-        ui.div(
-            ui.div(
-                ui.div(ui.span("新建服务商", class_="provider-name"), class_="provider-row"),
-                ui.div(
-                    ui.div(provider_form("", {}, is_new=True), class_="provider-body-inner"),
-                    class_="provider-panel provider-form-panel",
-                ),
-                class_="provider-card is-open is-editing",
-            )
-        )
-        if provider_mode == "create"
-        else None,
-        class_="settings-stack",
-    )
-
     appearance_body = ui.div(
+        ui.tags.h3(localized("外观", "Appearance", "外觀"), class_="settings-block-title mb-0"),
         ui.div(
             settings_row(
                 localized("界面语言", "Interface language", "介面語言"),
                 ui.input_select(
-                    "workspace_language",
+                    "pr_workspace_language",
                     None,
-                    choices={"zh-Hans": "简体中文", "zh-Hant": "繁體中文", "en": "English"},
+                    choices={
+                        "zh-Hans": "简体中文",
+                        "zh-Hant": "繁體中文",
+                        "en": "English",
+                    },
                     selected=appearance.get("language", "zh-Hans"),
                 ),
             ),
             settings_row(
                 "信息密度",
                 ui.input_select(
-                    "workspace_density",
+                    "pr_workspace_density",
                     None,
                     choices={"normal": "标准", "compact": "紧凑"},
                     selected=appearance.get("density"),
@@ -921,17 +1045,26 @@ def build_settings(
             settings_row(
                 "对话字号",
                 ui.input_select(
-                    "workspace_font",
+                    "pr_workspace_font",
                     None,
                     choices={"normal": "标准", "large": "加大"},
                     selected=appearance.get("font"),
                 ),
             ),
-            ui.div(
-                wbtn("保存外观", "save_appearance", kind="primary"),
-                class_="settings-card-actions",
-            ),
             class_="settings-card",
+        ),
+        class_="settings-block",
+    )
+    general_body = ui.div(
+        runner_body,
+        appearance_body,
+        ui.div(
+            wbtn(
+                localized("保存通用设置", "Save general settings", "儲存通用設定"),
+                "pr_save_general",
+                kind="primary",
+            ),
+            class_="settings-actions",
         ),
         class_="settings-stack",
     )
@@ -943,92 +1076,63 @@ def build_settings(
                 type="button",
                 class_="settings-rail-item"
                 + (" is-active" if name == active_section else ""),
+                aria_current="page" if name == active_section else None,
                 onclick=(
-                    "Shiny.setInputValue('settings_section', "
-                    f"'{name}', {{priority: 'event'}})"
-                ),
+                    "Shiny.setInputValue('pr_settings_section', "
+                    f"{json.dumps(name)}, {{priority: 'event'}})"
+                ) if name != active_section else None,
             )
             for name, label in (
-                ("runner", localized("运行器", "Runtime", "執行器")),
+                ("general", localized("通用", "General", "通用")),
                 ("models", localized("模型", "Models", "模型")),
-                ("appearance", localized("外观", "Appearance", "外觀")),
+                ("prompts", localized("系统提示词", "System Prompt", "系統提示詞")),
             )
         ],
         class_="settings-rail",
     )
 
-    if active_section == "runner":
-        pane = runner_body
-    elif active_section == "models":
-        pane = models_body
+    if active_section == "models":
+        pane = provider_cards(providers, provider_expanded)
+    elif active_section == "prompts":
+        pane = prompts_body
     else:
-        pane = appearance_body
+        pane = general_body
 
     return ui.div(
         ui.div(
             ui.div(
-                ui.div(localized("设置", "Settings", "設定"), class_="settings-sheet-title"),
+                ui.div(
+                    localized("设置", "Settings", "設定"),
+                    class_="settings-sheet-title",
+                ),
+                ui.span(ui.output_text("pr_settings_status", inline=True), class_="settings-status", role="status"),
                 ui.tags.button(
-                    ui.tags.i(class_="bi bi-x-lg"),
+                    pr_icon("x-lg"),
                     type="button",
                     class_="settings-sheet-close",
-                    onclick="Shiny.setInputValue('cancel_settings', Math.random(), {priority: 'event'})",
+                    title="关闭",
+                    aria_label="关闭",
+                    onclick="Shiny.setInputValue('pr_cancel_settings', Math.random(), {priority: 'event'})",
                 ),
                 class_="settings-sheet-head",
             ),
-            ui.div(rail, ui.div(pane, class_="settings-pane"), class_="settings-sheet-body"),
             ui.div(
-                ui.tags.span(status, class_="settings-status"),
-                wbtn("关闭", "cancel_settings", kind="ghost"),
-                class_="settings-sheet-footer",
+                rail,
+                ui.div(pane, class_="settings-pane"),
+                class_="settings-sheet-body",
             ),
             class_="settings-sheet",
-            onclick="event.stopPropagation()",
         ),
-        class_=f"nb-modal settings-panel{active}",
-        onclick="Shiny.setInputValue('cancel_settings', Math.random(), {priority: 'event'})",
+        class_=f"pr-modal settings-panel{active}",
+        data_pr_settings_section=active_section,
+        onclick="if (event.target === this) Shiny.setInputValue('pr_cancel_settings', Math.random(), {priority: 'event'})",
     )
 
 
-# ── 整页 ──────────────────────────────────────────────────────────────────────
+# ── 整页结构 ──────────────────────────────────────────────────────────────────
 
 
-def build_head_content(catalog: list[dict]) -> Any:
-    return ui.head_content(
-        ui.tags.link(rel="icon", href="pi-rust-logo.svg", type="image/svg+xml"),
-        ui.tags.link(
-            rel="stylesheet",
-            href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css",
-        ),
-        ui.tags.style(read_asset("chat.css")),
-        ui.tags.style(read_asset("app.css")),
-        ui.tags.style(read_asset("settings.css")),
-        ui.tags.style(read_asset("workspace.css")),
-        ui.tags.script(read_asset("marked.min.js")),
-        ui.tags.script(
-            json.dumps(
-                {
-                    "items": [
-                        {
-                            "key": f"{i['provider']}/{i['id']}",
-                            "name": i["name"],
-                            "provider": i["provider"],
-                            "id": i["id"],
-                        }
-                        for i in catalog
-                    ]
-                },
-                ensure_ascii=False,
-            ).replace("<", "\\u003c"),
-            type="application/json",
-            id="model-catalog-data",
-        ),
-        ui.tags.script(src="chat_renderer.js"),
-        ui.tags.script(read_asset("workspace.js")),
-        ui.tags.script(src="app.js"),
-    )
-
-
+# 组装同一 DOM 内的会话工具栏、项目列表和聊天区。
 def build_app_ui(
     *,
     catalog: list[dict],
@@ -1037,9 +1141,9 @@ def build_app_ui(
     default_effort: str,
 ) -> Any:
     send_button = ui.tags.button(
-        ui.tags.i(class_="bi bi-send"),
+        pr_icon("send"),
         {"aria-label": "发送"},
-        id="chat_compose_action",
+        id="pr_chat_compose_action",
         type="button",
         class_="btn btn-primary nb-send-btn",
         title="发送",
@@ -1047,20 +1151,20 @@ def build_app_ui(
 
     compose_toolbar = ui.div(
         ui.div(
-            ui.input_file("chat_attachments", None, multiple=True, button_label="附件"),
+            ui.input_file("pr_chat_attachments", None, multiple=True, button_label="附件"),
             ui.tags.button(
-                ui.tags.i(class_="bi bi-paperclip"),
+                pr_icon("paperclip"),
                 type="button",
                 class_="agent-attach-btn",
                 title="添加附件",
-                onclick="var f=document.querySelector('#chat_attachments input[type=file]'); if(f) f.click();",
+                onclick="var f=document.querySelector('#pr_chat_attachments input[type=file]'); if(f) f.click();",
             ),
             class_="agent-attachment-pick",
         ),
         ui.div(
             ui.div(
                 ui.input_select(
-                    "model",
+                    "pr_model",
                     None,
                     choices=model_choices or {"": "（没有可用模型）"},
                     selected=default_model,
@@ -1069,10 +1173,10 @@ def build_app_ui(
             ),
             ui.tags.button(
                 ui.tags.span("选择模型", class_="model-picker-label"),
-                ui.tags.i(class_="bi bi-chevron-expand", **{"aria-hidden": "true"}),
+                pr_icon("chevron-expand"),
                 type="button",
                 class_="model-picker-btn",
-                id="model-picker-btn",
+                id="pr-model-picker-btn",
                 **{"aria-haspopup": "listbox", "aria-expanded": "false"},
             ),
             ui.div(
@@ -1083,9 +1187,9 @@ def build_app_ui(
                         placeholder="搜索当前代理模型",
                         **{"aria-label": "搜索当前代理模型"},
                     ),
-                    ui.div(class_="model-list", id="model-list", role="listbox"),
+                    ui.div(class_="model-list", id="pr-model-list", role="listbox"),
                     class_="model-picker-pop",
-                    id="model-picker-pop",
+                    id="pr-model-picker-pop",
                     hidden=True,
                 ),
                 class_="model-picker",
@@ -1094,7 +1198,7 @@ def build_app_ui(
         ),
         ui.div(
             ui.input_select(
-                "effort",
+                "pr_effort",
                 None,
                 choices=choices(list(THINKING_LEVELS)),
                 selected=default_effort,
@@ -1105,296 +1209,123 @@ def build_app_ui(
         class_="compose-toolbar",
     )
 
-    return ui.page_fillable(
-        build_head_content(catalog),
-        ui.div(
-            ui.tags.aside(
-                ui.input_action_button(
-                    "new_thread",
-                    localized("+ 新会话", "+ New session", "+ 新對話"),
-                    class_="side-action",
+    catalog_seed = ui.tags.script(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "key": f"{i['provider']}/{i['id']}",
+                        "name": i["name"],
+                        "provider": i["provider"],
+                        "id": i["id"],
+                    }
+                    for i in catalog
+                ]
+            },
+            ensure_ascii=False,
+        ).replace("<", "\\u003c"),
+        type="application/json",
+        id="pr-model-catalog-data",
+    )
+
+    shell = ui.div(
+        ui.tags.aside(
+            sidebar_toolbar(),
+            ui.output_ui("pr_search_panel"),
+            sidebar_head(),
+            ui.output_ui("pr_sidebar_threads"),
+            ui.output_ui("pr_sidebar_status"),
+            ui.div(
+                ui.tags.button(
+                    pr_icon("gear"),
+                    localized("设置", "Settings", "設定"),
+                    id="pr_toggle_settings",
+                    type="button",
+                    class_="side-tool",
+                    onclick="Shiny.setInputValue('pr_toggle_settings', Math.random(), {priority: 'event'})",
                 ),
                 ui.tags.button(
-                    ui.tags.i(class_="bi bi-search"),
-                    localized("搜索", "Search", "搜尋"),
-                    id="toggle_search",
+                    pr_icon("folder2-open"),
+                    localized("项目文件", "Project files", "專案檔案"),
                     type="button",
-                    class_="side-action side-action-icon side-action-search",
-                    onclick="Shiny.setInputValue('toggle_search', Math.random(), {priority: 'event'})",
+                    class_="side-tool",
+                    onclick="Shiny.setInputValue('pr_workspace_open', Math.random(), {priority: 'event'})",
                 ),
-                ui.output_ui("search_panel"),
-                ui.output_ui("sidebar_threads"),
-                ui.output_ui("sidebar_status"),
-                ui.div(
-                    ui.tags.button(
-                        ui.tags.i(class_="bi bi-gear"),
-                        localized("设置", "Settings", "設定"),
-                        id="toggle_settings",
-                        type="button",
-                        class_="side-action side-action-icon side-action-settings",
-                        onclick="Shiny.setInputValue('toggle_settings', Math.random(), {priority: 'event'})",
-                    ),
-                    ui.div(
-                        ui.tags.button(
-                            ui.tags.i(class_="bi bi-folder2-open"),
-                            type="button",
-                            class_="side-refresh-btn",
-                            title="项目文件",
-                            aria_label="项目文件",
-                            onclick="Shiny.setInputValue('workspace_open', Math.random(), {priority: 'event'})",
-                        ),
-                        ui.tags.button(
-                            ui.tags.i(class_="bi bi-arrow-clockwise"),
-                            {"aria-label": "刷新会话"},
-                            id="refresh_threads",
-                            type="button",
-                            class_="side-refresh-btn",
-                            title="刷新会话",
-                            onclick="Shiny.setInputValue('refresh_threads', Math.random(), {priority: 'event'})",
-                        ),
-                        class_="side-footer-actions",
-                    ),
-                    class_="sidebar-footer",
-                ),
-                class_="sidebar",
+                class_="pr-sidebar-footer",
             ),
-            ui.tags.main(
-                ui.div(
-                    ui.card(
-                        ui.card_header(
-                            ui.div(
-                                ui.output_ui("chat_title"),
-                                ui.tags.button(
-                                    ui.tags.i(class_="bi bi-diagram-3"),
-                                    type="button",
-                                    class_="chat-head-action",
-                                    title="会话分支：切换或从历史节点继续",
-                                    aria_label="会话分支",
-                                    onclick="Shiny.setInputValue('branch_open', Math.random(), {priority: 'event'})",
-                                ),
-                                class_="chat-head",
+            class_="pr-sidebar",
+        ),
+        ui.tags.main(
+            ui.div(
+                ui.card(
+                    ui.card_header(
+                        ui.div(
+                            ui.output_ui("pr_chat_title"),
+                            ui.tags.button(
+                                pr_icon("diagram-3"),
+                                type="button",
+                                class_="chat-head-action",
+                                title="会话分支：切换或从历史节点继续",
+                                aria_label="会话分支",
+                                onclick="Shiny.setInputValue('pr_branch_open', Math.random(), {priority: 'event'})",
                             ),
+                            class_="chat-head",
                         ),
-                        ui.card_body(
-                            ui.div(
-                                ui.tags.div(
-                                    id="chat_renderer_host", class_="nb-chat-host"
-                                ),
-                                ui.tags.div(
-                                    "选择一个会话，或点击「新会话」",
-                                    id="chat_renderer_placeholder",
-                                    class_="nb-chat-placeholder",
-                                ),
-                                class_="nb-chat-stage",
-                            ),
-                            ui.div(
-                                ui.input_submit_textarea(
-                                    "chat_draft",
-                                    None,
-                                    placeholder="输入任务；输入 / 查看命令与技能…",
-                                    rows=3,
-                                    width="100%",
-                                    submit_key="enter",
-                                    button=send_button,
-                                    toolbar=compose_toolbar,
-                                ),
-                                ui.div(
-                                    id="workbench-completions",
-                                    hidden=True,
-                                    class_="workbench-completions",
-                                ),
-                                ui.div(id="workbench-queue", role="status"),
-                                ui.output_ui("attachment_preview"),
-                                class_="chat-compose-shell",
-                            ),
-                        ),
-                        class_="chat-card",
                     ),
-                    class_="chat-workspace",
+                    ui.card_body(
+                        ui.div(
+                            ui.tags.div(
+                                id="pr_chat_renderer_host", class_="nb-chat-host"
+                            ),
+                            ui.tags.div(
+                                "选择一个会话，或点击「新会话」",
+                                id="pr_chat_renderer_placeholder",
+                                class_="nb-chat-placeholder",
+                            ),
+                            class_="nb-chat-stage",
+                        ),
+                        ui.div(
+                            ui.input_submit_textarea(
+                                "pr_chat_draft",
+                                None,
+                                placeholder="输入任务；输入 / 查看命令与技能…",
+                                rows=3,
+                                width="100%",
+                                submit_key="enter",
+                                button=send_button,
+                                toolbar=compose_toolbar,
+                            ),
+                            ui.div(
+                                id="pr-workbench-completions",
+                                hidden=True,
+                                class_="workbench-completions",
+                            ),
+                            ui.div(id="pr-workbench-queue", role="status"),
+                            ui.output_ui("pr_attachment_preview"),
+                            class_="chat-compose-shell",
+                        ),
+                    ),
+                    class_="chat-card",
                 ),
-                class_="main",
+                class_="chat-workspace",
             ),
-            ui.output_ui("settings_panel"),
-            ui.output_ui("project_picker"),
-            class_="app-shell",
+            class_="pr-main",
+        ),
+        ui.output_ui("pr_settings_panel"),
+        ui.output_ui("pr_project_picker"),
+        class_="pr-shell",
+    )
+
+    return ui.page_fillable(
+        ui.busy_indicators.use(pulse=False),
+        ui.div(
+            _panel_dependency(),
+            catalog_seed,
+            shell,
+            class_="pr-root",
         ),
         height="100dvh",
         padding=0,
         title="Pi Rust",
         fillable_mobile=True,
-    )
-
-
-# ── 系统目录选择器 ────────────────────────────────────────────────────────────
-# Windows 走 IFileOpenDialog（资源管理器同款「选择文件夹」），macOS 走 osascript，
-# Linux 走 zenity / kdialog / yad；都不可用时回落到 tkinter。
-# 对话框在独立子进程里跑，不阻塞 Shiny 的事件循环。
-
-
-def _run(cmd: list[str], timeout: float = 600.0) -> str:
-    try:
-        done = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if done.returncode != 0:
-        return ""
-    return done.stdout.strip()
-
-
-def _windows_pick(title: str) -> str:
-    import ctypes
-    from ctypes import POINTER, byref, c_ubyte, c_ulong, c_ushort, c_void_p, c_wchar_p
-    from ctypes.wintypes import HWND
-
-    ole32 = ctypes.windll.ole32
-
-    class GUID(ctypes.Structure):
-        _fields_ = [
-            ("Data1", c_ulong),
-            ("Data2", c_ushort),
-            ("Data3", c_ushort),
-            ("Data4", c_ubyte * 8),
-        ]
-
-    def guid(text: str) -> GUID:
-        out = GUID()
-        if ole32.CLSIDFromString(c_wchar_p(text), byref(out)) != 0:
-            raise OSError("GUID 解析失败")
-        return out
-
-    clsid_dialog = guid("{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}")
-    iid_dialog = guid("{d57c7288-d4ad-4768-be02-9d969532d960}")
-
-    fos_pickfolders = 0x20
-    fos_forcefilesystem = 0x40
-    fos_pathmustexist = 0x800
-    sign_filesyspath = 0x80058000
-    clsctx_inproc = 1
-
-    def method(ptr, index, restype, *argtypes):
-        table = ctypes.cast(ptr, POINTER(POINTER(c_void_p)))[0]
-        proto = ctypes.WINFUNCTYPE(restype, c_void_p, *argtypes)
-        return proto(table[index])
-
-    if ole32.CoInitializeEx(None, 2) < 0:  # COINIT_APARTMENTTHREADED
-        raise OSError("COM 初始化失败")
-    dialog = c_void_p()
-    item = c_void_p()
-    display = c_wchar_p()
-    try:
-        if (
-            ole32.CoCreateInstance(
-                byref(clsid_dialog),
-                None,
-                clsctx_inproc,
-                byref(iid_dialog),
-                byref(dialog),
-            )
-            != 0
-        ):
-            raise OSError("无法创建目录对话框")
-        options = c_ulong()
-        method(dialog, 10, ctypes.c_long, POINTER(c_ulong))(dialog, byref(options))
-        method(dialog, 9, ctypes.c_long, c_ulong)(
-            dialog,
-            options.value | fos_pickfolders | fos_forcefilesystem | fos_pathmustexist,
-        )
-        method(dialog, 17, ctypes.c_long, c_wchar_p)(dialog, title)
-        if method(dialog, 3, ctypes.c_long, HWND)(dialog, None) != 0:
-            return ""  # 用户取消
-        if (
-            method(dialog, 20, ctypes.c_long, POINTER(c_void_p))(dialog, byref(item))
-            != 0
-        ):
-            return ""
-        method(item, 5, ctypes.c_long, c_ulong, POINTER(c_wchar_p))(
-            item, sign_filesyspath, byref(display)
-        )
-        path = str(display.value or "").strip()
-        if display:
-            ole32.CoTaskMemFree(display)
-        return path
-    finally:
-        for ptr in (item, dialog):
-            if ptr and ptr.value:
-                with contextlib.suppress(OSError):
-                    method(ptr, 2, ctypes.c_ulong)(ptr)  # Release
-        ole32.CoUninitialize()
-
-
-def _mac_pick(title: str) -> str:
-    script = f'POSIX path of (choose folder with prompt "{title}")'
-    return _run(["osascript", "-e", script])
-
-
-def _linux_pick(title: str) -> str:
-    if shutil.which("zenity"):
-        out = _run(["zenity", "--file-selection", "--directory", f"--title={title}"])
-        if out:
-            return out
-    if shutil.which("kdialog"):
-        out = _run(
-            [
-                "kdialog",
-                "--getexistingdirectory",
-                os.path.expanduser("~"),
-                "--title",
-                title,
-            ]
-        )
-        if out:
-            return out
-    if shutil.which("yad"):
-        return _run(["yad", "--file", "--directory", f"--title={title}"])
-    return ""
-
-
-def _tk_pick(title: str) -> str:
-    code = (
-        "import tkinter as tk\n"
-        "from tkinter import filedialog\n"
-        "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True)\n"
-        f"print(filedialog.askdirectory(title={title!r}) or '')\n"
-    )
-    return _run([sys.executable, "-B", "-c", code])
-
-
-def _native(title: str) -> str:
-    if sys.platform.startswith("win"):
-        return _windows_pick(title)
-    if sys.platform == "darwin":
-        return _mac_pick(title)
-    return _linux_pick(title)
-
-
-def pick_directory(title: str = TITLE) -> str | None:
-    """弹系统对话框；用户取消或环境不支持时返回 None。"""
-    path = ""
-    try:
-        path = _native(title)
-    except (OSError, RuntimeError):
-        path = ""
-    if not path:
-        try:
-            path = _tk_pick(title)
-        except (OSError, RuntimeError):
-            path = ""
-    path = str(path or "").strip()
-    if not path:
-        return None
-    candidate = Path(path)
-    return str(candidate) if candidate.is_dir() else None
-
-
-def picker_available() -> bool:
-    if sys.platform.startswith("win") or sys.platform == "darwin":
-        return True
-    return bool(
-        shutil.which("zenity") or shutil.which("kdialog") or shutil.which("yad")
     )

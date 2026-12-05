@@ -29,10 +29,11 @@ from .config import (
     resolve_binary,
     resolve_model,
     resolve_thinking,
+    sync_system_prompt_file,
+    system_prompt,
 )
 from .data import (
     Thread,
-    active_entries,
     checked_file,
     create,
     directory,
@@ -40,7 +41,7 @@ from .data import (
     file_for_safe,
     get,
     message_blocks,
-    message_items,
+    read_thread_messages,
     threads,
     update,
     usage_of,
@@ -102,9 +103,12 @@ def context_window(model_key: str) -> int:
 
 
 class PirustService:
+    # 初始化会话连接状态并记录当前进程加载的提示词。
     def __init__(self, settings: PirustSettings) -> None:
         self.settings = settings
         self.conn: PiConnection | None = None
+        self._connect_lock = asyncio.Lock()
+        self._prompt_content = ""
         self.thread: Thread | None = None
         self.catalog: list[dict] = []
         self.levels: list[str] = []
@@ -231,9 +235,17 @@ class PirustService:
         self.settings.thread_id = provider_sid(PROVIDER, thread.id)
         return thread
 
-    async def _connect(self) -> PiConnection:
+    # 串行启动和重连，避免同一会话开启两个运行器进程。
+    async def _connect(self, *, reload_prompt: bool = False) -> PiConnection:
+        async with self._connect_lock:
+            return await self._connect_locked(reload_prompt)
+
+    # 新启动直接加载，已有连接仅在下一回合开始前按需重连。
+    async def _connect_locked(self, reload_prompt: bool) -> PiConnection:
         if self.conn is not None and not self.conn.reader.done():
-            return self.conn
+            if not reload_prompt or self.busy or self._prompt_content == system_prompt():
+                return self.conn
+            await self.disconnect()
         problem = binary_problem()
         if problem:
             raise RuntimeError(problem)
@@ -243,6 +255,8 @@ class PirustService:
         directory_path.mkdir(parents=True, exist_ok=True)
         path = file_for(thread)
         self._events = asyncio.Queue()
+        prompt_content = system_prompt()
+        prompt_file = sync_system_prompt_file(prompt_content)
         conn = PiConnection.start(
             self._cwd,
             directory_path,
@@ -251,7 +265,9 @@ class PirustService:
             resolve_binary(),
             self._on_event,
             self._on_disconnect,
+            system_prompt_file=prompt_file,
         )
+        self._prompt_content = prompt_content
         self.conn = conn
         state = await conn.request("get_state", timeout=30)
         if state.get("sessionId") != thread.id:
@@ -342,20 +358,9 @@ class PirustService:
         await self._connect()
         return self.settings.thread_id
 
+    # 复用独立的只读存档入口，不依赖运行器连接。
     async def read_thread_messages(self) -> list[dict]:
-        thread = self._thread_row()
-        path = file_for(thread)
-        if path is None:
-            return []
-        items: list[dict] = []
-        for entry in active_entries(path):
-            message = entry.get("message")
-            if isinstance(message, dict):
-                items.extend(
-                    {**item, "entry_id": entry.get("id")}
-                    for item in message_items(message)
-                )
-        return items
+        return await asyncio.to_thread(read_thread_messages, self._thread_row())
 
     async def commands(self) -> list[dict]:
         if self.conn is None or self.conn.closed or self.conn.reader.done():
@@ -367,11 +372,12 @@ class PirustService:
 
     # ── 回合 ──────────────────────────────────────────────────────────────────
 
+    # 回合开始前确认运行器加载了最新保存的提示词。
     async def stream_turn_items(
         self, prompt: str, image_paths: list[str] | None = None
     ) -> AsyncIterator[tuple[str, Any]]:
         """把一次回合压成三种载荷：event（过程）、delta（增量文本）、final（最终回答）。"""
-        conn = await self._connect()
+        conn = await self._connect(reload_prompt=True)
         if self._events is None:
             raise RuntimeError("事件队列未初始化")
         thread = self._thread_row()
@@ -485,12 +491,14 @@ class PirustService:
             self.thread = update(self.thread.id, thinking=level)
         remember(self.thread.model if self.thread else "", level)
 
+    # 固定本次要停止的回合，避免等待 RPC 时回合已结束而读到空状态。
     async def interrupt(self) -> str:
-        if self.conn is not None and self._turn is not None and not self._turn.done():
+        turn = self._turn
+        if self.conn is not None and turn is not None and not turn.done():
             with contextlib.suppress(RuntimeError, TimeoutError):
                 await self.conn.request("abort", timeout=8)
-            if not self._turn.done():
-                self._turn.set_result({"aborted": True})
+            if not turn.done():
+                turn.set_result({"aborted": True})
             return "已停止当前回合"
         return "当前没有运行中的任务"
 

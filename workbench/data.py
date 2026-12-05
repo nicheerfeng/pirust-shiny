@@ -82,8 +82,9 @@ class Thread:
 
 @contextmanager
 def database():
-    connection = sqlite3.connect(DATA / "threads.sqlite3", timeout=3)
+    connection = sqlite3.connect(DATA / "threads.sqlite3", timeout=10.0)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=10000")
     try:
         with connection:
             yield connection
@@ -93,6 +94,8 @@ def database():
 
 def initialize() -> None:
     with database() as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("""CREATE TABLE IF NOT EXISTS threads (
             id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL,
             model TEXT NOT NULL, thinking TEXT NOT NULL, file TEXT,
@@ -116,13 +119,15 @@ def insert_thread(connection: sqlite3.Connection, thread: Thread) -> None:
     )
 
 
-def threads() -> list[Thread]:
+# 正文搜索可在读取索引时排除归档，避免归档会话占用搜索上限。
+def threads(*, include_archived: bool = True) -> list[Thread]:
     with database() as connection:
         return [
             Thread(**row)
             # nosemgrep: python-sql-injection
             for row in connection.execute(
-                "SELECT * FROM threads ORDER BY updated DESC LIMIT 500"
+                "SELECT * FROM threads WHERE (? OR archived = 0) ORDER BY updated DESC LIMIT 500",
+                (include_archived,),
             )
         ]
 
@@ -747,6 +752,22 @@ def active_entries(path: Path) -> Iterator[dict]:
                 yield entry
 
 
+# 直接从原生存档读取当前分支，不启动运行器。
+def read_thread_messages(thread: Thread) -> list[dict]:
+    path = file_for(thread)
+    if path is None:
+        return []
+    items = []
+    for entry in active_entries(path):
+        message = entry.get("message")
+        if isinstance(message, dict):
+            items.extend(
+                {**item, "entry_id": entry.get("id")}
+                for item in message_items(message)
+            )
+    return items
+
+
 def reference_text(thread: Thread) -> str:
     path = file_for(thread)
     if path is None:
@@ -820,6 +841,7 @@ def export_markdown(thread: Thread) -> str:
     return chr(10).join(lines).rstrip() + chr(10)
 
 
+# 只打开未归档会话的记录文件并查找正文片段。
 def search_messages(
     keyword: str,
     *,
@@ -827,12 +849,11 @@ def search_messages(
     per_thread: int = 3,
     max_bytes: int = 8 * 1024 * 1024,
 ) -> list[dict]:
-    """在会话正文里找关键词；返回命中片段，供侧栏展开。"""
     needle = keyword.strip().lower()
     if len(needle) < 2:
         return []
     hits: list[dict] = []
-    for thread in threads():
+    for thread in threads(include_archived=False):
         path = file_for_safe(thread)
         if path is None:
             continue
