@@ -1,10 +1,6 @@
-"""内核：路径、配置文件读写、子进程监护、按行 JSON 通道。
+"""内核：路径、沙箱校验、配置文件读写、子进程监护、按行 JSON 通道。
 
 本模块不导入本包的其它模块，是全部依赖的根部。
-两个契约：
-
-    JsonStore    read_object / save_object —— 原子读写，失败不损坏原文件
-    LineChannel  PiConnection              —— 子进程 + 按行 JSON 请求应答 + 超时 + 关闭
 """
 
 from __future__ import annotations
@@ -21,8 +17,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
-# ── 路径 ──────────────────────────────────────────────────────────────────────
-# 本包的上一级即项目根目录：workbench/ 只装代码，运行数据与静态资源都在根目录下。
+# ── 路径与配置 ────────────────────────────────────────────────────────────────
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSET_DIR = ROOT / "www"
@@ -33,7 +28,48 @@ ATTACHMENTS = DATA / "attachments"
 WORKSPACE = DATA / "workspace"
 MODELS = PROFILE / "models.json"
 DEFAULTS = DATA / "settings.json"
+SYSTEM_PROMPT_FILE = PROFILE / "system-prompt.md"
 BIN_ROOT = ROOT / "pi-rust" / "bin"
+DEFAULT_CWD = Path(os.environ.get("PI_RUST_DEFAULT_CWD") or ROOT).resolve()
+THREAD_LIST_LIMIT = 200
+
+
+def _build_system_binary_dirs() -> tuple[Path, ...]:
+    dirs: list[Path] = []
+    env_dir = str(os.environ.get("PI_RUST_BIN_DIR") or "").strip()
+    if env_dir:
+        for part in env_dir.split(os.pathsep):
+            if part.strip():
+                dirs.append(Path(part.strip()).expanduser())
+    elif os.name != "nt":
+        dirs.append(Path("/opt/pi-rust/bin"))
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for entry in dirs:
+        key = str(entry)
+        if key not in seen:
+            seen.add(key)
+            unique.append(entry)
+    return tuple(unique)
+
+
+SYSTEM_BINARY_DIRS: tuple[Path, ...] = _build_system_binary_dirs()
+
+
+def _build_allowed_roots() -> tuple[Path, ...]:
+    """可选限制允许挂载的工作区根目录（PI_RUST_ALLOWED_ROOTS），默认不限制。"""
+    raw = str(os.environ.get("PI_RUST_ALLOWED_ROOTS") or "").strip()
+    if not raw or raw == "*":
+        return ()
+    roots: list[Path] = []
+    for part in raw.split(os.pathsep):
+        text = part.strip()
+        if text:
+            roots.append(Path(text).expanduser().resolve())
+    return tuple(dict.fromkeys(roots))
+
+
+ALLOWED_ROOTS: tuple[Path, ...] = _build_allowed_roots()
 
 # ── 常量 ──────────────────────────────────────────────────────────────────────
 
@@ -86,19 +122,67 @@ def save_object(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
-def workspace_path(raw: str) -> Path:
-    """校验一个可挂载的目录：必须存在，且不能落在运行数据目录里。"""
-    path = (Path(raw).expanduser() if raw.strip() else WORKSPACE).resolve(strict=True)
-    if not path.is_dir():
-        raise ValueError("请选择有效的工作目录")
-    if (
-        path == DATA
-        or DATA in path.parents
-        and path != WORKSPACE
-        and WORKSPACE not in path.parents
+# ── 工作区沙箱边界校验 ────────────────────────────────────────────────────────
+
+
+def _ensure_allowed_path(resolved: Path) -> Path:
+    data_resolved = DATA.resolve()
+    ws_resolved = WORKSPACE.resolve()
+    bin_resolved = BIN_ROOT.resolve()
+    if resolved == data_resolved or (
+        resolved.is_relative_to(data_resolved)
+        and not resolved.is_relative_to(ws_resolved)
     ):
         raise ValueError("不能在运行数据目录中启动会话")
-    return path
+    if resolved == bin_resolved or resolved.is_relative_to(bin_resolved):
+        raise ValueError("不能在运行器目录中启动会话")
+    if ALLOWED_ROOTS:
+        in_allowed = resolved.is_relative_to(ws_resolved) or any(
+            resolved.is_relative_to(root) for root in ALLOWED_ROOTS
+        )
+        if not in_allowed:
+            raise ValueError("目录超出允许的工作区范围")
+    return resolved
+
+
+def is_path_allowed(path: Path) -> bool:
+    try:
+        _ensure_allowed_path(path.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def allowed_picker_roots() -> list[dict[str, str]]:
+    """当存在 allowed_roots 沙箱限制时，返回可作为起点的合法根目录列表。"""
+    if not ALLOWED_ROOTS:
+        return []
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for root in (*ALLOWED_ROOTS, WORKSPACE.resolve()):
+        try:
+            resolved = root.resolve()
+            if not resolved.is_dir():
+                continue
+        except OSError:
+            continue
+        key = str(resolved).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"name": resolved.name or str(resolved), "path": str(resolved)})
+    return items
+
+
+def workspace_path(raw: str) -> Path:
+    """校验一个可挂载的目录：必须存在，且落在允许工作区范围内、不能在运行数据目录。"""
+    candidate = Path(raw).expanduser() if raw.strip() else WORKSPACE
+    if not candidate.exists():
+        raise ValueError(f"工作目录不存在：{candidate}")
+    path = candidate.resolve(strict=True)
+    if not path.is_dir():
+        raise ValueError("请选择有效的工作目录")
+    return _ensure_allowed_path(path)
 
 
 # ── 子进程环境 ────────────────────────────────────────────────────────────────
@@ -152,7 +236,6 @@ def process_environment(directory: Path) -> dict[str, str]:
 
 
 # ── 进程监护 ──────────────────────────────────────────────────────────────────
-# Windows 用 Job Object，POSIX 用进程组信号；两条实现共享同一组方法。
 
 
 class ProcessGuard(Protocol):
@@ -186,7 +269,6 @@ class WindowsJobGuard:
         self.handle = kernel.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
-        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION：JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         data = ctypes.create_string_buffer(144)
         wintypes.DWORD.from_buffer(data, 16).value = 0x2000
         if not kernel.SetInformationJobObject(self.handle, 9, data, len(data)):
@@ -227,7 +309,6 @@ class PosixGroupGuard:
 
     @staticmethod
     def _signal_group(process: subprocess.Popen, sig: int) -> bool:
-        # killpg / getpgid 只在 POSIX 上存在
         killpg = getattr(os, "killpg", None)
         getpgid = getattr(os, "getpgid", None)
         if killpg is None or getpgid is None:
@@ -279,6 +360,7 @@ class PiConnection:
         self.reader = asyncio.create_task(self.read())
         self.errors = asyncio.create_task(self.drain_errors())
 
+    # 仅将自定义提示词追加到默认内容，不替换运行器的内置规则。
     @classmethod
     def start(
         cls,
@@ -289,6 +371,8 @@ class PiConnection:
         binary: Path,
         receive,
         disconnected,
+        *,
+        system_prompt_file: Path | None = None,
     ) -> PiConnection:
         args = [
             str(binary),
@@ -298,6 +382,8 @@ class PiConnection:
             "--session-dir",
             str(directory),
         ]
+        if system_prompt_file is not None:
+            args.extend(["--append-system-prompt", str(system_prompt_file)])
         args.extend(
             ["--session", str(session_file)]
             if session_file
@@ -451,31 +537,48 @@ def describe_host() -> str:
     return f"{platform.system()} {platform.machine()}"
 
 
-# ── 目录浏览（项目选择器） ────────────────────────────────────────────────────
-# 与 pi-web 一致：进程序内列目录，前端只负责呈现，不依赖系统对话框。
+# ── 目录浏览（项目选择器，受 ALLOWED_ROOTS 沙箱约束） ─────────────────────────
 
 
 def browse_start(directory: str | None = None) -> str:
-    """选择器的起点：给定目录 → 用户主目录。"""
-    path = Path(directory).expanduser() if directory else Path.home()
+    """选择器的起点：给定目录 → DEFAULT_CWD / ALLOWED_ROOTS → WORKSPACE。"""
+    if directory and directory.strip():
+        path = Path(directory).expanduser()
+    elif ALLOWED_ROOTS:
+        path = DEFAULT_CWD if is_path_allowed(DEFAULT_CWD) else ALLOWED_ROOTS[0]
+    else:
+        path = DEFAULT_CWD if DEFAULT_CWD.is_dir() else Path.home()
     if not path.is_dir():
-        raise ValueError("目录不存在或不可读取")
-    return str(path.resolve(strict=True))
+        if WORKSPACE.is_dir():
+            path = WORKSPACE
+        else:
+            raise ValueError("目录不存在或不可读取")
+    resolved = path.resolve(strict=True)
+    return str(_ensure_allowed_path(resolved))
 
 
 def parent_of(directory: str) -> str | None:
-    """上一级；已经是根（含 Windows 盘符根）时返回 None。"""
+    """上一级；到达系统根或沙箱允许根边界时返回 None。"""
     path = Path(directory).expanduser()
     try:
         resolved = path.resolve()
     except OSError:
         return None
+    if ALLOWED_ROOTS:
+        if resolved in ALLOWED_ROOTS or resolved == WORKSPACE.resolve():
+            return None
     parent = resolved.parent
-    return None if parent == resolved else str(parent)
+    if parent == resolved:
+        return None
+    if not is_path_allowed(parent):
+        return None
+    return str(parent)
 
 
 def windows_drives() -> list[dict]:
-    """Windows 盘符列表；其它平台返回空。"""
+    """Windows 盘符或受限沙箱根目录列表；非受限 POSIX 返回空。"""
+    if ALLOWED_ROOTS:
+        return allowed_picker_roots()
     if os.name != "nt":
         return []
     drives: list[dict] = []
@@ -490,17 +593,28 @@ def windows_drives() -> list[dict]:
 
 
 def list_directories(directory: str, limit: int = 500) -> list[dict]:
-    """列出可进入的子目录；不可读、坏链接直接跳过。"""
-    root = Path(directory).expanduser()
+    """列出可进入的子目录；跳过隐藏目录与运行时/运行器内部目录。"""
+    root = _ensure_allowed_path(Path(directory).expanduser().resolve(strict=True))
+    data_resolved = DATA.resolve()
+    ws_resolved = WORKSPACE.resolve()
+    bin_resolved = BIN_ROOT.resolve()
     entries: list[dict] = []
     with os.scandir(root) as scan:
         for entry in scan:
             if entry.name.startswith("."):
                 continue
             try:
-                if not entry.is_dir():
+                if not entry.is_dir(follow_symlinks=False):
                     continue
+                child = (root / entry.name).resolve()
             except OSError:
+                continue
+            if child == bin_resolved or child.is_relative_to(bin_resolved):
+                continue
+            if child == data_resolved or (
+                child.is_relative_to(data_resolved)
+                and not child.is_relative_to(ws_resolved)
+            ):
                 continue
             entries.append({"name": entry.name, "path": str(root / entry.name)})
             if len(entries) >= limit:
@@ -510,13 +624,16 @@ def list_directories(directory: str, limit: int = 500) -> list[dict]:
 
 
 def create_directory(parent: str, name: str) -> str:
-    """在当前目录下新建一个子目录；只接受单段名字。"""
+    """在当前允许目录下新建一个子目录；只接受单段名字。"""
+    parent_resolved = _ensure_allowed_path(
+        Path(parent).expanduser().resolve(strict=True)
+    )
     clean = str(name or "").strip()
-    if not clean or clean in {".", ".."} or any(char in clean for char in "/\\0"):
+    if not clean or clean in {".", ".."} or any(char in clean for char in "/\\\0"):
         raise ValueError("新目录名只能是一段文件夹名")
-    target = Path(parent).expanduser() / clean
+    target = parent_resolved / clean
     target.mkdir()
-    return str(target.resolve())
+    return str(_ensure_allowed_path(target.resolve()))
 
 
 def send_to_recycle_bin(path: Path) -> None:
@@ -547,7 +664,7 @@ def _windows_recycle(path: Path) -> None:
         ]
 
     fo_delete = 3
-    flags = 0x0040 | 0x0010 | 0x0004  # 允许撤销 | 不确认 | 静默
+    flags = 0x0040 | 0x0010 | 0x0004
     operation = SHFILEOPSTRUCTW(
         None,
         fo_delete,

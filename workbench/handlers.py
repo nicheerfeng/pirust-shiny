@@ -7,18 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from sqlite3 import Error as SQLiteError
 from typing import Any
 
 from shiny import reactive, render, ui
 
 from .agent import native_thread_id, provider_sid
 from .config import remember
-from .data import set_archived
-from .data import export_json, export_markdown
+from .data import export_json, export_markdown, search_messages, set_archived, store_uploads
 from .data import fork as fork_thread_data
 from .data import get as get_thread
-from .data import search_messages
-from .data import store_uploads
 from .data import update as update_thread
 from .state import Workbench
 from .transcript import ThreadMeta
@@ -34,24 +32,34 @@ from .workspace import expand_references
 def register(wb: Workbench) -> None:
     input, output, session = wb.input, wb.output, wb.session
 
+    # ── 懒加载就绪握手 ────────────────────────────────────────────────────────
+
+    @reactive.effect
+    @reactive.event(input.pr_client_ready)
+    async def client_ready() -> None:
+        await wb.sync_client()
+
     # ── 会话创建与切换 ────────────────────────────────────────────────────────
 
     @reactive.effect
-    @reactive.event(input.new_thread)
+    @reactive.event(input.pr_new_thread)
     async def new_thread() -> None:
-        payload = input.new_thread()
+        payload = input.pr_new_thread()
         target = payload.get("cwd") if isinstance(payload, dict) else None
-        await wb.create_thread(str(target) if target else None)
+        try:
+            await wb.create_thread(str(target) if target else None)
+        except (ValueError, OSError) as exc:
+            wb.list_status.set(f"无法新建会话：{exc}")
 
     @reactive.effect
-    @reactive.event(input.thread_select)
+    @reactive.event(input.pr_thread_select)
     async def select_thread() -> None:
-        sid = str(input.thread_select() or "")
+        sid = str(input.pr_thread_select() or "")
         if sid:
             await wb.activate(sid)
 
     @reactive.effect
-    @reactive.event(input.refresh_threads)
+    @reactive.event(input.pr_refresh_threads)
     async def refresh_thread_list() -> None:
         wb.refresh_threads()
         wb.touch_sidebar()
@@ -59,14 +67,14 @@ def register(wb: Workbench) -> None:
     # ── 侧栏折叠与搜索 ────────────────────────────────────────────────────────
 
     @reactive.effect
-    @reactive.event(input.toggle_search)
+    @reactive.event(input.pr_toggle_search)
     def toggle_search() -> None:
         wb.search_open.set(not wb.search_open.get())
 
     @reactive.effect
-    @reactive.event(input.toggle_project)
+    @reactive.event(input.pr_toggle_project)
     def toggle_project() -> None:
-        raw = str(input.toggle_project() or "")
+        raw = str(input.pr_toggle_project() or "")
         if not raw or raw == "None":
             return
         current = set(wb.project_collapsed.get())
@@ -74,16 +82,17 @@ def register(wb: Workbench) -> None:
         wb.project_collapsed.set(frozenset(current))
 
     @reactive.effect
-    @reactive.event(input.toggle_project_threads_more)
+    @reactive.event(input.pr_toggle_project_threads_more)
     def toggle_project_threads_more() -> None:
         wb.threads_expanded.set(not wb.threads_expanded.get())
 
     # ── 行内按钮：重命名 / 分叉 / 归档 ────────────────────────────────────────
 
+    # 处理会话操作；归档时同时丢弃该会话的待发送队列。
     @reactive.effect
-    @reactive.event(input.thread_action)
+    @reactive.event(input.pr_thread_action)
     async def thread_action() -> None:
-        payload = input.thread_action() or {}
+        payload = input.pr_thread_action() or {}
         sid = str(payload.get("sid") or "")
         action = str(payload.get("action") or "")
         if not sid or sid.startswith("draft:"):
@@ -104,6 +113,7 @@ def register(wb: Workbench) -> None:
                     await wb.call(service, "archive_thread", sid)
                 else:
                     update_thread(native_thread_id(sid), archived=1)
+                wb.queued.pop(sid, None)
                 wb.runtime.drop_session(sid)
                 if wb.read(wb.active_sid) == sid:
                     wb.active_sid.set("")
@@ -135,15 +145,15 @@ def register(wb: Workbench) -> None:
         filename = f"{name}.{suffix}"
         mime = "application/json" if as_json else "text/markdown"
         await session.send_custom_message(
-            "nb_download",
+            "pr_download",
             {"name": filename, "mime": mime + ";charset=utf-8", "content": content},
         )
         target.list_status.set(f"已导出：{filename}")
 
     @reactive.effect
-    @reactive.event(input.thread_rename)
+    @reactive.event(input.pr_thread_rename)
     async def thread_rename() -> None:
-        payload = input.thread_rename() or {}
+        payload = input.pr_thread_rename() or {}
         sid = str(payload.get("sid") or "")
         value = " ".join(str(payload.get("value") or "").split())[:100]
         if not sid or not value or sid.startswith("draft:"):
@@ -193,56 +203,72 @@ def register(wb: Workbench) -> None:
         target.list_status.set("已从末尾创建分叉")
 
     @reactive.effect
-    @reactive.event(input.fork_thread)
+    @reactive.event(input.pr_fork_thread)
     async def fork_thread() -> None:
         await fork(wb)
 
     # ── 模型与思考等级 ────────────────────────────────────────────────────────
 
+    # 未启动的会话只保存选择，不因切换控件值而启动运行器。
+    async def save_inactive_control(sid: str, field: str, value: str) -> None:
+        if sid.startswith("draft:"):
+            return
+        row = await asyncio.to_thread(get_thread, native_thread_id(sid))
+        if getattr(row, field) != value:
+            await asyncio.to_thread(update_thread, row.id, **{field: value})
+
+    # 模型未变化时跳过 RPC，例如从侧栏打开正在生成的会话。
     @reactive.effect
-    @reactive.event(input.model)
+    @reactive.event(input.pr_model)
     async def change_model() -> None:
-        value = str(input.model() or "")
+        value = str(input.pr_model() or "")
         sid = wb.read(wb.active_sid)
         if not value or not sid:
             return
         service = wb.pool.get(sid)
         try:
             if service is None:
-                remember(value, str(input.effort() or ""))
+                await save_inactive_control(sid, "model", value)
+                remember(value, str(input.pr_effort() or ""))
+                return
+            if service.thread is not None and service.thread.model == value:
                 return
             await wb.call(service, "set_model", value)
             wb.list_status.set(f"已切换模型：{value}")
-        except (ValueError, OSError, RuntimeError) as exc:
+        except (ValueError, OSError, RuntimeError, SQLiteError) as exc:
             wb.list_status.set(f"切换模型失败：{exc}")
 
+    # 未变化的思考等级也跳过 RPC，未启动时只写会话配置。
     @reactive.effect
-    @reactive.event(input.effort)
+    @reactive.event(input.pr_effort)
     async def change_effort() -> None:
-        value = str(input.effort() or "")
+        value = str(input.pr_effort() or "")
         sid = wb.read(wb.active_sid)
         if not value or not sid:
             return
         service = wb.pool.get(sid)
         try:
             if service is None:
-                remember(str(input.model() or ""), value)
+                await save_inactive_control(sid, "thinking", value)
+                remember(str(input.pr_model() or ""), value)
+                return
+            if service.thread is not None and service.thread.thinking == value:
                 return
             await wb.call(service, "set_thinking", value)
             wb.list_status.set(f"已切换思考等级：{value}")
-        except (ValueError, OSError, RuntimeError) as exc:
+        except (ValueError, OSError, RuntimeError, SQLiteError) as exc:
             wb.list_status.set(f"切换思考等级失败：{exc}")
 
     # ── 发送与停止 ────────────────────────────────────────────────────────────
 
     @reactive.effect
-    @reactive.event(input.chat_submit)
+    @reactive.event(input.pr_chat_submit)
     async def submit_chat_draft() -> None:
-        payload = input.chat_submit()
+        payload = input.pr_chat_submit()
         if not isinstance(payload, dict):
             return
         text = str(payload.get("text") or "").strip()
-        uploads = input.chat_attachments() or []
+        uploads = input.pr_chat_attachments() or []
         if not text and not uploads:
             return
         sid = wb.read(wb.active_sid)
@@ -268,34 +294,39 @@ def register(wb: Workbench) -> None:
             wb.list_status.set(f"发送失败：{error}")
             return
         await session.send_custom_message(
-            "workbench_submitted", {"sequence": payload.get("sequence")}
+            "pr_submitted", {"sequence": payload.get("sequence")}
         )
         await session.send_custom_message(
-            "nb_clear_attachments", {"input_id": "chat_attachments"}
+            "pr_clear_attachments", {"input_id": "pr_chat_attachments"}
         )
 
+    # 停止本次捕获的回合，并清空其排队消息。
     @reactive.effect
-    @reactive.event(input.chat_stop)
+    @reactive.event(input.pr_chat_stop)
     async def stop_chat_turn() -> None:
         sid = wb.read(wb.active_sid)
         if not sid:
             return
         wb.queued.pop(sid, None)
+        task = wb.runtime.task_cache.get(sid)
+        if task is None or task.done():
+            return
         service = wb.pool.get(sid)
         if service is not None:
             with contextlib.suppress(ValueError, OSError, RuntimeError):
                 await wb.call(service, "interrupt")
-        task = wb.runtime.task_cache.get(sid)
-        if task is not None and not task.done():
+        if not task.done():
             task.cancel()
 
-    # ── 正文检索（按关键词缓存，避免每次按键都扫盘） ──────────────────────────
+    # ── 正文检索（按侧栏版本与关键词缓存，归档/恢复后重查） ──────────────────
 
-    cache: dict[str, list[dict]] = {}
+    cache: dict[tuple[int, str], list[dict]] = {}
 
-    def search_hits(target: Workbench, keyword: str) -> list[dict]:
-        if keyword in cache:
-            return cache[keyword]
+    # 只缓存当前列表版本的未归档命中，避免已归档会话留在结果里。
+    def search_hits(keyword: str, revision: int) -> list[dict]:
+        key = (revision, keyword)
+        if key in cache:
+            return cache[key]
         try:
             found = search_messages(keyword, limit=24)
         except (ValueError, OSError):
@@ -304,17 +335,17 @@ def register(wb: Workbench) -> None:
             {**hit, "sid": provider_sid("pi-rust", str(hit.get("id") or ""))}
             for hit in found
         ]
-        if len(cache) > 8:
+        if len(cache) >= 8:
             cache.pop(next(iter(cache)))
-        cache[keyword] = mapped
+        cache[key] = mapped
         return mapped
 
     # ── 输出 ──────────────────────────────────────────────────────────────────
 
     @reactive.effect
-    @reactive.event(input.search_jump)
+    @reactive.event(input.pr_search_jump)
     async def jump_to_match() -> None:
-        hit = input.search_jump()
+        hit = input.pr_search_jump()
         if not isinstance(hit, dict) or not hit.get("sid"):
             return
         sid = str(hit["sid"])
@@ -322,40 +353,30 @@ def register(wb: Workbench) -> None:
             wb.runtime.loaded_sessions.discard(sid)
         await wb.activate(sid)
         await session.send_custom_message(
-            "workbench_jump", {"entry": str(hit.get("entry") or "")}
+            "pr_jump", {"entry": str(hit.get("entry") or "")}
         )
 
     @output
     @render.ui
-    def chat_title() -> Any:
+    def pr_chat_title() -> Any:
         return build_chat_title(wb.active_title.get())
 
+    # 隐藏搜索时从正常项目视图开始，不保留之前的过滤范围。
     @output
     @render.ui
-    def search_panel() -> Any:
-        return build_search_panel(
-            open=wb.search_open.get(),
-            scope=wb.input_value("search_scope", "active"),
-        )
+    def pr_search_panel() -> Any:
+        return build_search_panel(open=wb.search_open.get())
 
+    # 搜索仅涵盖未归档会话；关闭搜索后恢复归档区和完整列表。
     @output
     @render.ui
-    def sidebar_threads() -> Any:
-        wb.sidebar_revision.get()
-        scope = wb.input_value("search_scope", "active")
-        keyword = ""
-        hits: list[dict] = []
-        if wb.search_open.get():
-            keyword = str(input.thread_search() or "").strip().lower()
-            if len(keyword) >= 2:
-                archived_ids = {native_thread_id(row.sid) for row in wb.archived_list.get()}
-                hits = [
-                    {**hit, "archived": hit.get("id") in archived_ids}
-                    for hit in search_hits(wb, keyword)
-                ]
+    def pr_sidebar_threads() -> Any:
+        revision = wb.sidebar_revision.get()
+        searching = wb.search_open.get()
+        keyword = wb.input_value("pr_thread_search").strip().lower() if searching else ""
         return build_sidebar(
             threads=wb.thread_list.get(),
-            archived=wb.archived_list.get(),
+            archived=[] if searching else wb.archived_list.get(),
             projects=wb.projects(),
             active_sid=wb.active_sid.get(),
             runtime=wb.runtime,
@@ -363,16 +384,16 @@ def register(wb: Workbench) -> None:
             collapsed=wb.project_collapsed.get(),
             expanded=wb.threads_expanded.get(),
             loading=bool(wb.threads_loading.get()),
-            scope=scope,
-            hits=hits,
+            hits=search_hits(keyword, revision) if len(keyword) >= 2 else None,
         )
 
+    # 排序、移除等结果放在侧栏播报，不需要打开设置才能看到。
     @output
     @render.ui
-    def sidebar_status() -> Any:
-        return ui.div(wb.list_status.get(), class_="sidebar-status")
+    def pr_sidebar_status() -> Any:
+        return ui.div(wb.list_status.get(), class_="sidebar-status", role="status")
 
     @output
     @render.ui
-    def attachment_preview() -> Any:
-        return build_attachment_preview(input.chat_attachments() or [])
+    def pr_attachment_preview() -> Any:
+        return build_attachment_preview(input.pr_chat_attachments() or [])

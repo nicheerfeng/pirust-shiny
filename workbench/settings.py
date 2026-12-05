@@ -1,13 +1,11 @@
-"""设置层：运行器、模型服务商、项目挂载与系统目录选择器。
+"""设置层：运行器、模型服务商、项目挂载与进程内目录选择器。
 
 和事件层一样只借 Workbench 一个入口；设置面板的 HTML 由 ui.build_settings 生成。
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -21,18 +19,21 @@ from .config import (
     delete_provider,
     describe_platform,
     discover_runners,
-    edit_project,
     project_paths,
     providers,
     remove_project,
-    reorder_project,
+    reorder_projects,
     resolve_binary,
     runner_choice,
-    save_appearance,
+    save_general_settings,
+    save_system_prompt,
+    system_prompt,
+)
+from .config import (
     save_provider as write_provider,
-    save_runner_choice,
 )
 from .kernel import (
+    allowed_picker_roots,
     browse_start,
     create_directory,
     list_directories,
@@ -43,146 +44,114 @@ from .state import Workbench
 from .ui import build_picker_panel, build_settings
 
 
+# 注册设置保存事件及面板输出。
 def register_settings(wb: Workbench) -> None:
     input, output, session = wb.input, wb.output, wb.session
 
     # ── 打开与关闭 ────────────────────────────────────────────────────────────
 
+    # 切换设置面板。
     @reactive.effect
-    @reactive.event(input.toggle_settings)
+    @reactive.event(input.pr_toggle_settings)
     def toggle_settings() -> None:
         wb.settings_open.set(not wb.settings_open.get())
         wb.settings_status.set("")
 
+    # 关闭设置面板。
     @reactive.effect
-    @reactive.event(input.cancel_settings)
+    @reactive.event(input.pr_cancel_settings)
     def cancel_settings() -> None:
         wb.settings_open.set(False)
         wb.settings_status.set("")
 
+    # 切换左侧设置栏目时清空旧提示。
     @reactive.effect
-    @reactive.event(input.save_defaults)
-    async def save_settings() -> None:
+    @reactive.event(input.pr_settings_section)
+    def switch_settings_section() -> None:
+        wb.settings_status.set("")
+
+    # 同一页的运行器和外观以一次提交保存，并即时更新外观。
+    @reactive.effect
+    @reactive.event(input.pr_save_general)
+    async def update_general_settings() -> None:
+        runner = wb.read_input("pr_settings_runner")
+        changed_runner = runner != runner_choice()
         try:
-            save_runner_choice(str(input.settings_runner() or ""))
-            wb.settings_status.set(binary_problem() or "已保存")
-            wb.refresh_threads()
-            wb.touch_sidebar()
+            save_general_settings(
+                runner,
+                wb.read_input("pr_workspace_density", "normal"),
+                wb.read_input("pr_workspace_font", "normal"),
+                wb.read_input("pr_workspace_language", "zh-Hans"),
+            )
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"保存失败：{exc}")
-
-    # ── 服务商 ────────────────────────────────────────────────────────────────
-
-    @reactive.effect
-    @reactive.event(input.provider_new)
-    def provider_new() -> None:
-        wb.provider_selected.set("")
-        wb.provider_mode.set("create")
-
-    @reactive.effect
-    @reactive.event(input.provider_open)
-    def provider_open() -> None:
-        """点服务商那一行：展开/收起模型明细；编辑态下点行只是收起编辑。"""
-        name = str(input.provider_open() or "")
-        if wb.provider_mode.get() != "browse":
-            wb.provider_mode.set("browse")
-            wb.provider_selected.set(name)
             return
-        wb.provider_selected.set("" if name == wb.provider_selected.get() else name)
+        wb.settings_revision.set(wb.settings_revision.get() + 1)
+        wb.settings_status.set("通用设置已保存")
+        await session.send_custom_message("pr_workspace_appearance", appearance())
+        if changed_runner:
+            try:
+                wb.refresh_threads()
+            except (ValueError, OSError) as exc:
+                wb.list_status.set(f"刷新会话失败：{exc}")
+            wb.touch_sidebar()
 
-    @reactive.effect
-    @reactive.event(input.provider_edit_open)
-    def provider_edit_open() -> None:
-        if wb.provider_selected.get():
-            wb.provider_mode.set("edit")
+    # ── 服务商（公共配置 JSON + 模型卡片列表统一落盘） ────────────────────────
 
+    # 新建或保存当前服务商：接收公共配置对象、apiKey 与有序模型列表。
     @reactive.effect
-    @reactive.event(input.provider_cancel)
-    def provider_cancel() -> None:
-        wb.provider_mode.set("browse")
-
-    @reactive.effect
-    @reactive.event(input.provider_action)
-    async def provider_action() -> None:
-        payload = input.provider_action() or {}
-        name = str(payload.get("name") or "")
-        action = str(payload.get("action") or "")
-        if not name:
+    @reactive.event(input.pr_provider_save)
+    async def save_provider() -> None:
+        payload = input.pr_provider_save()
+        if not isinstance(payload, dict) or not wb.settings_open.get():
             return
-        if action == "edit":
-            wb.provider_selected.set(name)
-            wb.provider_mode.set("edit")
-        elif action == "copy":
-            url = str((providers().get(name) or {}).get("baseUrl") or "")
-            await session.send_custom_message("nb_copy_text", {"text": url})
-        elif action == "delete":
-            wb.provider_pending.set(name)
-            ui.modal_show(
-                ui.modal(
-                    ui.p(f"删除服务商「{name}」？"),
-                    ui.p(
-                        "只移除配置，不影响已有会话与存档。",
-                        class_="settings-block-desc",
-                    ),
-                    title="删除服务商",
-                    easy_close=True,
-                    footer=ui.div(
-                        ui.modal_button("取消"),
-                        ui.input_action_button(
-                            "provider_delete_yes", "删除", class_="btn-danger"
-                        ),
-                    ),
-                ),
-                session=session,
+        name = str(payload.get("name") or "").strip()
+        is_new = bool(payload.get("isNew"))
+        public_cfg = payload.get("public")
+        raw_models = payload.get("models")
+        models = list(raw_models) if isinstance(raw_models, (list, tuple)) else []
+        try:
+            if not isinstance(public_cfg, dict):
+                raise ValueError("公共配置必须是 JSON 对象")
+            current = providers()
+            if is_new and name in current:
+                raise ValueError(f"服务商「{name}」已存在")
+            if not is_new and name not in current:
+                raise ValueError("该服务商已不存在")
+            write_provider(
+                name,
+                {**public_cfg, "models": models},
+                str(payload.get("apiKey") or ""),
             )
+        except (ValueError, OSError) as exc:
+            wb.settings_status.set(f"保存失败：{exc}")
+            return
+        wb.expanded_provider = name
+        wb.settings_revision.set(wb.settings_revision.get() + 1)
+        wb.settings_status.set(str(payload.get("message") or f"已保存服务商「{name}」"))
+        await wb.push_model_catalog()
 
+    # 删除整个服务商及其配置（不影响已有会话与存档）。
     @reactive.effect
-    @reactive.event(input.provider_delete_yes)
-    async def provider_delete_yes() -> None:
-        name = wb.provider_pending.get()
-        if not name:
+    @reactive.event(input.pr_provider_delete)
+    async def remove_provider() -> None:
+        payload = input.pr_provider_delete()
+        name = str(payload.get("name") if isinstance(payload, dict) else payload or "").strip()
+        if not name or not wb.settings_open.get():
             return
         try:
             delete_provider(name)
-            wb.provider_pending.set("")
-            wb.provider_selected.set("")
-            wb.provider_mode.set("browse")
-            ui.modal_remove()
-            await wb.push_model_catalog()
-            wb.settings_status.set(f"已删除服务商：{name}")
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"删除失败：{exc}")
+            return
+        if wb.expanded_provider == name:
+            wb.expanded_provider = ""
+        wb.settings_revision.set(wb.settings_revision.get() + 1)
+        wb.settings_status.set(f"已删除服务商：{name}")
+        await wb.push_model_catalog()
 
     @reactive.effect
-    @reactive.event(input.save_provider)
-    async def save_provider() -> None:
-        try:
-            name = str(input.provider_id() or "").strip()
-            definitions = json.loads(str(input.provider_models() or "[]"))
-            write_provider(
-                name,
-                {
-                    "api": str(input.provider_api() or "openai-completions"),
-                    "baseUrl": str(input.provider_url() or ""),
-                    "models": definitions,
-                },
-                str(input.provider_key() or ""),
-            )
-            wb.provider_selected.set(name)
-            wb.provider_mode.set("browse")
-            await wb.push_model_catalog()
-            wb.settings_status.set("模型资源已保存，新会话生效")
-        except (ValueError, OSError) as exc:
-            wb.settings_status.set(f"保存失败：{exc}")
-
-    @reactive.effect
-    @reactive.event(input.provider_edit)
-    def track_provider() -> None:
-        # 设置面板本身不读 provider_edit（会形成循环依赖），由这里中转
-        wb.provider_selected.set(str(input.provider_edit() or ""))
-
-    @reactive.effect
-    @reactive.event(input.model_catalog_request)
+    @reactive.event(input.pr_model_catalog_request)
     async def model_catalog_request() -> None:
         with contextlib.suppress(RuntimeError, ValueError):
             await wb.push_model_catalog()
@@ -190,16 +159,17 @@ def register_settings(wb: Workbench) -> None:
     # ── 项目 ──────────────────────────────────────────────────────────────────
 
     @reactive.effect
-    @reactive.event(input.project_add_yes)
+    @reactive.event(input.pr_project_add_yes)
     def project_add_yes() -> None:
         try:
             entry = add_project(
-                str(input.project_add_path() or ""), str(input.project_add_name() or "")
+                str(input.pr_project_add_path() or ""),
+                str(input.pr_project_add_name() or ""),
             )
             wb.project_cwd.set(entry["path"])
             wb.refresh_threads()
             wb.touch_sidebar()
-            ui.modal_remove()
+            ui.modal_remove(session=session)
             wb.settings_status.set(f"已添加项目：{entry['name']}")
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"添加失败：{exc}")
@@ -219,10 +189,21 @@ def register_settings(wb: Workbench) -> None:
         wb.picker_error.set("")
 
     @reactive.effect
-    @reactive.event(input.project_add_open)
+    @reactive.event(input.pr_project_add_open)
     def project_add_open() -> None:
-        """打开进程内目录选择器；Windows 先列盘符。"""
+        """打开进程内目录选择器；受 allowed_roots 约束时不越权列全盘。"""
         wb.picker_open.set(True)
+        roots = allowed_picker_roots()
+        if roots:
+            if len(roots) == 1:
+                load_picker(roots[0]["path"])
+                return
+            wb.picker_path.set("")
+            wb.picker_parent.set("")
+            wb.picker_dirs.set([])
+            wb.picker_drives.set(roots)
+            wb.picker_error.set("")
+            return
         if os.name == "nt":
             wb.picker_path.set("")
             wb.picker_parent.set("")
@@ -233,25 +214,35 @@ def register_settings(wb: Workbench) -> None:
         load_picker(str(wb.read(wb.project_cwd) or ""))
 
     @reactive.effect
-    @reactive.event(input.picker_close)
+    @reactive.event(input.pr_picker_close)
     def picker_close() -> None:
         wb.picker_open.set(False)
         wb.picker_error.set("")
 
     @reactive.effect
-    @reactive.event(input.picker_enter)
+    @reactive.event(input.pr_picker_enter)
     def picker_enter() -> None:
-        value = str(input.picker_enter() or "")
+        value = str(input.pr_picker_enter() or "")
         if value:
             load_picker(value)
 
     @reactive.effect
-    @reactive.event(input.picker_up)
+    @reactive.event(input.pr_picker_up)
     def picker_up() -> None:
         parent = wb.read(wb.picker_parent)
         if parent:
             load_picker(parent)
-        elif os.name == "nt":
+            return
+        roots = allowed_picker_roots()
+        if roots:
+            if len(roots) > 1:
+                wb.picker_path.set("")
+                wb.picker_parent.set("")
+                wb.picker_dirs.set([])
+                wb.picker_drives.set(roots)
+                wb.picker_error.set("")
+            return
+        if os.name == "nt":
             wb.picker_path.set("")
             wb.picker_parent.set("")
             wb.picker_dirs.set([])
@@ -259,17 +250,17 @@ def register_settings(wb: Workbench) -> None:
             wb.picker_error.set("")
 
     @reactive.effect
-    @reactive.event(input.picker_go)
+    @reactive.event(input.pr_picker_go)
     def picker_go() -> None:
-        value = str(input.picker_path() or "").strip()
+        value = str(input.pr_picker_path() or "").strip()
         if value:
             load_picker(value)
 
     @reactive.effect
-    @reactive.event(input.picker_mkdir)
+    @reactive.event(input.pr_picker_mkdir)
     def picker_mkdir() -> None:
         current = wb.read(wb.picker_path)
-        name = str(input.picker_new_name() or "").strip()
+        name = str(input.pr_picker_new_name() or "").strip()
         if not current:
             wb.picker_error.set("先进入一个目录再新建")
             return
@@ -278,13 +269,13 @@ def register_settings(wb: Workbench) -> None:
         except (OSError, ValueError) as exc:
             wb.picker_error.set(f"新建失败：{exc}")
             return
-        ui.update_text("picker_new_name", value="", session=session)
+        ui.update_text("pr_picker_new_name", value="", session=session)
         load_picker(created)
 
     @reactive.effect
-    @reactive.event(input.picker_confirm)
+    @reactive.event(input.pr_picker_confirm)
     def picker_confirm() -> None:
-        current = str(input.picker_path() or wb.read(wb.picker_path)).strip()
+        current = str(input.pr_picker_path() or wb.read(wb.picker_path)).strip()
         if not current:
             wb.picker_error.set("请选择一个目录")
             return
@@ -299,40 +290,40 @@ def register_settings(wb: Workbench) -> None:
         wb.touch_sidebar()
         wb.settings_status.set(f"已添加项目：{entry['name']}")
 
+    # 行内确认后只移除项目挂载，失败原因显示在侧栏而不弹窗。
     @reactive.effect
-    @reactive.event(input.project_remove)
+    @reactive.event(input.pr_project_remove)
     def project_remove() -> None:
-        path = str(input.project_remove() or "")
-        if not path or path == "None":
-            return
-        busy = [
-            meta
-            for meta in wb.runtime.thread_meta.values()
-            if meta.cwd
-            and Path(meta.cwd).resolve() == Path(path).resolve()
-            and meta.sid in wb.runtime.generating_sessions
-        ]
-        if busy:
-            wb.settings_status.set("该项目有正在运行的会话，请先停止")
+        path = input.pr_project_remove()
+        if not isinstance(path, str) or not path:
             return
         try:
+            target = Path(path).resolve()
+            if any(
+                meta.sid in wb.runtime.generating_sessions
+                and meta.cwd
+                and Path(meta.cwd).resolve() == target
+                for meta in wb.runtime.thread_meta.values()
+            ):
+                wb.list_status.set("该项目有正在运行的会话，请先停止")
+                return
+            cwd = wb.project_cwd.get()
+            was_current = bool(cwd and Path(cwd).resolve() == target)
             remove_project(path)
-        except (ValueError, OSError) as exc:
-            wb.settings_status.set(f"移除失败：{exc}")
+        except (ValueError, OSError, RuntimeError) as exc:
+            wb.list_status.set(f"移除挂载失败：{exc}")
             return
-        if (
-            wb.read(wb.project_cwd)
-            and Path(wb.read(wb.project_cwd)).resolve() == Path(path).resolve()
-        ):
+        if was_current:
             remaining = project_paths()
             wb.project_cwd.set(remaining[0] if remaining else "")
+        wb.list_status.set("已移除项目挂载")
         wb.touch_sidebar()
 
     # ── 输出 ──────────────────────────────────────────────────────────────────
 
     @output
     @render.ui
-    def project_picker() -> Any:
+    def pr_project_picker() -> Any:
         return build_picker_panel(
             open=bool(wb.picker_open.get()),
             path=wb.picker_path.get(),
@@ -342,80 +333,55 @@ def register_settings(wb: Workbench) -> None:
             error=wb.picker_error.get(),
         )
 
+    # 保存正文即启用自动追加，清空则恢复运行器默认。
     @reactive.effect
-    @reactive.event(input.save_appearance)
-    async def update_appearance() -> None:
+    @reactive.event(input.pr_save_system_prompt)
+    def update_system_prompt() -> None:
+        content = str(input.pr_system_prompt_content() or "")
         try:
-            save_appearance(
-                str(input.workspace_density() or "normal"),
-                str(input.workspace_font() or "normal"),
-                str(input.workspace_language() or "zh-Hans"),
-            )
-        except (ValueError, OSError) as error:
-            wb.settings_status.set(str(error))
+            save_system_prompt(content)
+        except (ValueError, OSError) as exc:
+            wb.settings_status.set(f"保存失败：{exc}")
             return
-        await session.send_custom_message("workspace_appearance", {**appearance()})
-        wb.settings_status.set("外观已保存")
-
-    @reactive.effect
-    @reactive.event(input.project_edit)
-    def open_project_settings() -> None:
-        path = str(input.project_edit() or "")
-        project = next((item for item in wb.projects() if item["path"] == path), None)
-        if project is None:
-            return
-        wb.project_edit_path.set(path)
-        ui.modal_show(
-            ui.modal(
-                ui.input_text("project_label", "项目名称", value=project["name"]),
-                ui.input_select(
-                    "project_order",
-                    "位置",
-                    {"": "保持", "up": "上移一位", "pin": "移到顶部"},
-                ),
-                title="项目设置",
-                easy_close=True,
-                footer=ui.div(
-                    ui.modal_button("取消"),
-                    ui.input_action_button("save_project_edit", "保存"),
-                ),
-            ),
-            session=session,
+        wb.settings_status.set(
+            "系统提示词已保存，将在下一回合自动加载"
+            if content.strip()
+            else "自定义提示词已清除，下一回合使用默认提示词"
         )
 
-    @reactive.effect
-    @reactive.event(input.save_project_edit)
-    def save_project_edit() -> None:
-        try:
-            edit_project(
-                wb.project_edit_path.get(),
-                name=str(input.project_label() or ""),
-                move=str(input.project_order() or ""),
-            )
-        except (ValueError, OSError) as error:
-            wb.list_status.set(str(error))
-            return
-        ui.modal_remove(session=session)
-        wb.touch_sidebar()
+    # 在列表输出发出后解锁排序，避免连续操作使用旧列表。
+    async def finish_project_order() -> None:
+        await session.send_custom_message("pr_project_order_done", {})
 
+    # 接收完整顺序；Shiny 会把 WebSocket 数组转换成元组。
     @reactive.effect
-    @reactive.event(input.project_reorder)
+    @reactive.event(input.pr_project_reorder)
     def save_project_order() -> None:
-        payload = input.project_reorder()
-        if not isinstance(payload, dict):
-            return
+        payload = input.pr_project_reorder()
+        paths = payload.get("paths") if isinstance(payload, dict) else None
         try:
-            reorder_project(
-                str(payload.get("source") or ""), str(payload.get("before") or "")
-            )
+            if not isinstance(paths, (tuple, list)) or any(
+                not isinstance(path, str) for path in paths
+            ):
+                raise ValueError("项目顺序无效，请重新排序")
+            reorder_projects(paths)
+            wb.list_status.set("项目顺序已保存")
         except (ValueError, OSError) as error:
-            wb.list_status.set(str(error))
-            return
+            wb.list_status.set(f"排序未保存：{error}")
         wb.touch_sidebar()
+        session.on_flushed(finish_project_order)
 
+    # 独立刷新保存反馈，不因报错重新绘制并清空表单。
+    @output
+    @render.text
+    def pr_settings_status() -> str:
+        return wb.settings_status.get()
+
+    # 按当前设置页与服务商状态渲染面板。
     @output
     @render.ui
-    def settings_panel() -> Any:
+    def pr_settings_panel() -> Any:
+        wb.settings_revision.get()
         return build_settings(
             open=bool(wb.settings_open.get()),
             providers=providers(),
@@ -424,9 +390,8 @@ def register_settings(wb: Workbench) -> None:
             runner_hint=binary_problem() or "",
             platform_text=describe_platform(),
             binary_name=resolve_binary().name,
-            provider_selected=wb.provider_selected.get(),
-            provider_mode=wb.provider_mode.get(),
-            status=wb.settings_status.get(),
-            section=wb.input_value("settings_section", "runner"),
+            provider_expanded=wb.expanded_provider,
+            section=wb.input_value("pr_settings_section", "general"),
             appearance=appearance(),
+            system_prompt=system_prompt(),
         )

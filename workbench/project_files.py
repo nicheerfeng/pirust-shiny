@@ -10,7 +10,7 @@ from itertools import islice
 from pathlib import Path
 from xml.etree import ElementTree
 
-from .kernel import DATA
+from .kernel import BIN_ROOT, DATA, WORKSPACE
 
 _IMAGES = {
     ".png": "image/png",
@@ -29,14 +29,38 @@ _AUDIO = {
 }
 
 
+_HIDDEN_NAMES = {
+    "credentials.json",
+    "auth.json",
+    "id_rsa",
+    "id_ed25519",
+    "models.json",
+    "settings.json",
+    "threads.sqlite3",
+}
+
+
 def _visible(name: str) -> bool:
     return (
         not name.startswith(".")
         and name not in {"node_modules", "__pycache__", "runtime-data"}
-        and name.lower()
-        not in {"credentials.json", "auth.json", "id_rsa", "id_ed25519"}
+        and name.lower() not in _HIDDEN_NAMES
         and Path(name).suffix.lower() not in {".pem", ".key", ".pfx", ".p12"}
     )
+
+
+def _is_blocked_path(candidate: Path) -> bool:
+    data_resolved = DATA.resolve()
+    ws_resolved = WORKSPACE.resolve()
+    bin_resolved = BIN_ROOT.resolve()
+    if candidate == bin_resolved or candidate.is_relative_to(bin_resolved):
+        return True
+    if candidate == data_resolved or (
+        candidate.is_relative_to(data_resolved)
+        and not candidate.is_relative_to(ws_resolved)
+    ):
+        return True
+    return False
 
 
 def project_path(root: Path, relative: str = "") -> Path:
@@ -45,10 +69,7 @@ def project_path(root: Path, relative: str = "") -> Path:
     if request.is_absolute() or request.drive or ".." in request.parts:
         raise ValueError("请选择项目内的路径")
     candidate = root.joinpath(request).resolve(strict=True)
-    if not candidate.is_relative_to(root) or (
-        candidate.is_relative_to(DATA.resolve())
-        and not candidate.is_relative_to((DATA / "workspace").resolve())
-    ):
+    if not candidate.is_relative_to(root) or _is_blocked_path(candidate):
         raise ValueError("该路径不在可浏览范围内")
     if any(
         not _visible(part) for part in candidate.relative_to(root).parts + request.parts
@@ -61,18 +82,23 @@ def children(
     root: Path, relative: str = "", prefix: str = ""
 ) -> list[tuple[str, bool]]:
     directory = project_path(root, relative)
+    items: list[tuple[str, bool]] = []
     with os.scandir(directory) as entries:
-        items = [
-            (entry.name, entry.is_dir(follow_symlinks=False))
-            for entry in islice(entries, 5000)
-            if _visible(entry.name)
-            and not entry.is_symlink()
-            and entry.name.casefold().startswith(prefix.casefold())
-            and (
-                entry.is_dir(follow_symlinks=False)
-                or entry.is_file(follow_symlinks=False)
-            )
-        ]
+        for entry in islice(entries, 5000):
+            if not _visible(entry.name) or entry.is_symlink():
+                continue
+            if not entry.name.casefold().startswith(prefix.casefold()):
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if not (is_dir or is_file):
+                continue
+            if _is_blocked_path((directory / entry.name).resolve()):
+                continue
+            items.append((entry.name, is_dir))
     return sorted(items, key=lambda item: (not item[1], item[0].casefold()))[:300]
 
 

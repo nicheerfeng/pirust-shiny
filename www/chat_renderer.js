@@ -1,6 +1,14 @@
 (() => {
 	const threads = new Map();
 	let registered = false;
+	const COMPOSE_ICONS = {
+		"hourglass-split":
+			'<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.5 15a.5.5 0 1 1 0-1h1v-1a4.5 4.5 0 0 1 2.557-4.06c.29-.139.443-.377.443-.59v-.7c0-.213-.154-.451-.443-.59A4.5 4.5 0 0 1 3.5 3V2h-1a.5.5 0 0 1 0-1h11a.5.5 0 0 1 0 1h-1v1a4.5 4.5 0 0 1-2.557 4.06c-.29.139-.443.377-.443.59v.7c0 .213.154.451.443.59A4.5 4.5 0 0 1 12.5 13v1h1a.5.5 0 0 1 0 1zm2-13v1c0 .537.12 1.045.337 1.5h6.326c.216-.455.337-.963.337-1.5V2zm3 6.35c0 .701-.478 1.236-1.011 1.492A3.5 3.5 0 0 0 4.5 13s.866-1.299 3-1.48zm1 0v3.17c2.134.181 3 1.48 3 1.48a3.5 3.5 0 0 0-1.989-3.158C8.978 9.586 8.5 9.052 8.5 8.351z"/></svg>',
+		"stop-circle":
+			'<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 15A7 7 0 1 1 8 1a7 7 0 0 1 0 14m0 1A8 8 0 1 0 8 0a8 8 0 0 0 0 16"/><path d="M5 6.5A1.5 1.5 0 0 1 6.5 5h3A1.5 1.5 0 0 1 11 6.5v3A1.5 1.5 0 0 1 9.5 11h-3A1.5 1.5 0 0 1 5 9.5z"/></svg>',
+		send:
+			'<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11ZM6.636 10.07l2.761 4.338L14.13 2.576zm6.787-8.201L1.591 6.602l4.339 2.76z"/></svg>',
+	};
 	const composeState = {
 		generating: false,
 		connected: true,
@@ -8,8 +16,13 @@
 		waiting: false,
 		draft: false,
 		hasThread: false,
-		buttonId: "chat_compose_action",
+		buttonId: "pr_chat_compose_action",
 	};
+
+	function rootNode() {
+		return document.querySelector(".pr-root");
+	}
+
 	function jumpButton(host) {
 		const stage = host?.closest(".nb-chat-stage") || host?.parentElement;
 		if (!stage) return null;
@@ -36,10 +49,16 @@
 
 	function refreshJumpButton(state) {
 		const active = state.el.classList.contains("is-active");
-		const button = jumpButton(state.el.closest(".nb-chat-stage")?.querySelector(".nb-chat-host"));
+		const button = jumpButton(
+			state.el.closest(".nb-chat-stage")?.querySelector(".nb-chat-host"),
+		);
 		if (!button) return;
-		const behind = state.el.scrollHeight - state.el.scrollTop - state.el.clientHeight > 120;
-		button.classList.toggle("is-visible", active && behind && !state.followBottom);
+		const behind =
+			state.el.scrollHeight - state.el.scrollTop - state.el.clientHeight > 120;
+		button.classList.toggle(
+			"is-visible",
+			active && behind && !state.followBottom,
+		);
 	}
 
 	function isNearBottom(el) {
@@ -60,7 +79,7 @@
 	}
 	function refreshProcessTimers() {
 		document
-			.querySelectorAll(".nb-process-card.is-live[data-started-at]")
+			.querySelectorAll(".pr-root .nb-process-card.is-live[data-started-at]")
 			.forEach((card) => {
 				const startedAt = Number(card.getAttribute("data-started-at") || "");
 				const state = card.querySelector(".nb-process-state");
@@ -70,14 +89,14 @@
 			});
 	}
 	function getHost(id) {
-		return document.getElementById(id || "chat_renderer_host");
+		return document.getElementById(id || "pr_chat_renderer_host");
 	}
 	function getPlaceholder(id) {
-		return document.getElementById(id || "chat_renderer_placeholder");
+		return document.getElementById(id || "pr_chat_renderer_placeholder");
 	}
 	function ensureThread(sid, host) {
 		let state = threads.get(sid);
-		if (state) return state;
+		if (state && state.el.isConnected) return state;
 		const el = document.createElement("section");
 		el.className = "nb-thread";
 		el.dataset.sid = sid;
@@ -329,7 +348,7 @@
 		if (wasActive) setPlaceholder(placeholder, "选择一个 Session", true);
 	}
 	function autosizeComposer() {
-		const textarea = document.getElementById("chat_draft");
+		const textarea = document.getElementById("pr_chat_draft");
 		if (!textarea || textarea.dataset.bound === "1") return;
 		textarea.dataset.bound = "1";
 		const sync = () => {
@@ -344,9 +363,9 @@
 	}
 	function syncComposeUi() {
 		autosizeComposer();
-		const textarea = document.getElementById("chat_draft");
+		const textarea = document.getElementById("pr_chat_draft");
 		const button = document.getElementById(
-			composeState.buttonId || "chat_compose_action",
+			composeState.buttonId || "pr_chat_compose_action",
 		);
 		if (!button) return;
 		if (button.dataset.stopBound !== "1") {
@@ -357,7 +376,7 @@
 					if (button.dataset.generating !== "1" || !window.Shiny) return;
 					event.preventDefault();
 					event.stopPropagation();
-					window.Shiny.setInputValue("chat_stop", Date.now(), {
+					window.Shiny.setInputValue("pr_chat_stop", Date.now(), {
 						priority: "event",
 					});
 				},
@@ -367,7 +386,7 @@
 		if (textarea) textarea.readOnly = !composeState.writable;
 		const ready = composeState.writable && composeState.connected;
 		const uploads = document.querySelector(
-			'#chat_attachments input[type="file"]',
+			'#pr_chat_attachments input[type="file"]',
 		);
 		const hasDraft = !!(textarea?.value.trim() || uploads?.files?.length);
 		const waiting = !!composeState.waiting;
@@ -389,36 +408,39 @@
 			"aria-label",
 			waiting ? "Preparing..." : generating ? "Stop" : "Send",
 		);
-		const iconClass = waiting
-			? "bi-hourglass-split"
+		const iconName = waiting
+			? "hourglass-split"
 			: generating
-				? "bi-stop-circle"
-				: "bi-send";
-		if (!button.firstElementChild?.classList.contains(iconClass)) {
+				? "stop-circle"
+				: "send";
+		if (button.firstElementChild?.getAttribute("data-pr-icon") !== iconName) {
 			const icon = document.createElement("i");
-			icon.className = `bi ${iconClass}`;
+			icon.className = "pr-ic";
+			icon.setAttribute("data-pr-icon", iconName);
+			icon.innerHTML = COMPOSE_ICONS[iconName] || "";
 			button.replaceChildren(icon);
 		}
 	}
-	window.nbChatSyncComposeUi = syncComposeUi;
+	window.PiRustAgent = { ...(window.PiRustAgent || {}), syncComposeUi };
+
 	function copyText(text) {
 		if (!text || !navigator.clipboard) return;
 		navigator.clipboard.writeText(text);
 	}
 	function bindSkillPanel() {
-		if (document.body.dataset.skillsBound === "1") return;
-		document.body.dataset.skillsBound = "1";
+		if (document.body.dataset.prSkillsBound === "1") return;
+		document.body.dataset.prSkillsBound = "1";
 		const syncSkillsOpen = () => {
-			const workspace = document.querySelector(".chat-workspace");
+			const workspace = document.querySelector(".pr-root .chat-workspace");
 			if (!workspace) return;
 			workspace.classList.toggle(
 				"skills-open",
-				!!document.querySelector(".skills-panel.active") ||
-					!!document.querySelector(".token-panel.active"),
+				!!document.querySelector(".pr-root .skills-panel.active") ||
+					!!document.querySelector(".pr-root .token-panel.active"),
 			);
 		};
 		const tooltip = document.createElement("div");
-		tooltip.className = "skill-tooltip";
+		tooltip.className = "pr-skill-tooltip";
 		document.body.appendChild(tooltip);
 		const moveTooltip = (event) => {
 			const x = Math.min(event.clientX + 14, window.innerWidth - 340);
@@ -437,6 +459,7 @@
 			tooltip.classList.remove("active");
 		};
 		document.addEventListener("click", (event) => {
+			if (!event.target.closest?.(".pr-root")) return;
 			const copyMessage = event.target.closest("[data-chat-copy]");
 			if (copyMessage) {
 				copyText(copyMessage.getAttribute("data-chat-copy") || "");
@@ -450,7 +473,7 @@
 			const copySelected = event.target.closest("[data-skill-copy-selected]");
 			if (copySelected) {
 				const checks = Array.from(
-					document.querySelectorAll(".skill-check:checked"),
+					document.querySelectorAll(".pr-root .skill-check:checked"),
 				);
 				copyText(
 					checks
@@ -462,16 +485,17 @@
 			}
 		});
 		document.addEventListener("mouseover", (event) => {
-			const target = event.target.closest("[data-skill-tooltip]");
+			const target = event.target.closest?.(".pr-root [data-skill-tooltip]");
 			if (target) showTooltip(target, event);
 		});
 		document.addEventListener("mousemove", (event) => {
 			if (tooltip.classList.contains("active")) moveTooltip(event);
 		});
 		document.addEventListener("mouseout", (event) => {
-			if (event.target.closest("[data-skill-tooltip]")) hideTooltip();
+			if (event.target.closest?.(".pr-root [data-skill-tooltip]")) hideTooltip();
 		});
-		new MutationObserver(syncSkillsOpen).observe(document.body, {
+		const observerTarget = rootNode() || document.body;
+		new MutationObserver(syncSkillsOpen).observe(observerTarget, {
 			childList: true,
 			subtree: true,
 			attributes: true,
@@ -491,7 +515,9 @@
 		if (registered) return;
 		autosizeComposer();
 		bindSkillPanel();
-		setInterval(refreshProcessTimers, 1000);
+		if (!window.__prProcessTimer) {
+			window.__prProcessTimer = setInterval(refreshProcessTimers, 1000);
+		}
 		if (
 			!window.Shiny ||
 			typeof window.Shiny.addCustomMessageHandler !== "function"
@@ -500,7 +526,7 @@
 			return;
 		}
 		registered = true;
-		window.Shiny.addCustomMessageHandler("nb_chat_renderer", (msg) => {
+		window.Shiny.addCustomMessageHandler("pr_chat_renderer", (msg) => {
 			autosizeComposer();
 			const host = getHost(msg.host_id);
 			const placeholder = getPlaceholder(msg.placeholder_id);
@@ -534,11 +560,11 @@
 				removeThread(msg.sid, placeholder);
 			}
 		});
-		window.Shiny.addCustomMessageHandler("nb_chat_startup_wait", (msg) => {
+		window.Shiny.addCustomMessageHandler("pr_chat_startup_wait", (msg) => {
 			const host = getHost(msg.host_id);
 			setStartupWait(host, msg.text || "", !!msg.visible);
 		});
-		window.Shiny.addCustomMessageHandler("nb_chat_compose", (msg) => {
+		window.Shiny.addCustomMessageHandler("pr_chat_compose", (msg) => {
 			composeState.generating = !!msg.generating;
 			composeState.connected = !!msg.connected;
 			composeState.writable = !!msg.writable;
@@ -548,9 +574,9 @@
 			composeState.buttonId = msg.button_id || composeState.buttonId;
 			syncComposeUi();
 		});
-		window.Shiny.addCustomMessageHandler("nb_submit_waiting_draft", (msg) => {
+		window.Shiny.addCustomMessageHandler("pr_submit_waiting_draft", (msg) => {
 			const button = document.getElementById(
-				msg.button_id || composeState.buttonId || "chat_compose_action",
+				msg.button_id || composeState.buttonId || "pr_chat_compose_action",
 			);
 			if (!button) return;
 			composeState.draft = false;
@@ -558,7 +584,7 @@
 			syncComposeUi();
 			button.click();
 		});
-		window.Shiny.addCustomMessageHandler("nb_thread_graph", (msg) => {
+		window.Shiny.addCustomMessageHandler("pr_thread_graph", (msg) => {
 			if (msg.op === "hydrate") {
 				hydrateThreadGraph(msg.model || {}, msg.drawflow || null);
 				return;

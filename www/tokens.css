@@ -1,0 +1,96 @@
+/* ============================================================================
+ * Pi Rust 工作台全局莫兰迪语义 Token
+ * ============================================================================ */
+
+:root {
+	--td-radius-xs: 4px;
+	--td-radius-sm: 6px;
+	--td-radius-md: 10px;
+	--td-radius-lg: 14px;
+	--td-font-sans:
+		"Inter", "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
+	--td-font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+
+	/* 莫兰迪低视觉负担语义色板 */
+	--td-slate: #6c87a3;
+	--td-sage: #66917d;
+	--td-amber: #c49a6c;
+	--td-rose: #b86b77;
+	--td-stone: #8b939c;
+
+	/* 全局抑制 Shiny .recalculating 忙态高度撑大与透明度闪烁 */
+	--shiny-spinner-size: 0px;
+	--_shiny-fade-opacity: 1;
+}
+
+/* 未指定主题时回退到浅色，低优先级以便注册主题稳定覆写。 */
+:where(:root),
+[data-td-theme="morandi-light"] {
+	--td-bg: #f4f7fb;
+	--td-bg-soft: #f7f9fc;
+	--td-surface: #ffffff;
+	--td-surface-glass: rgba(255, 255, 255, 0.96);
+	--td-surface-muted: #f8fafc;
+	--td-surface-hover: #f1f5f9;
+	--td-border: #e2e8f0;
+	--td-border-strong: #cbd5e1;
+
+	--td-text: #0f172a;
+	--td-text-soft: #334155;
+	--td-muted: #64748b;
+
+	--td-primary: #5e7b97;
+	--td-on-primary: #fff;
+	--td-primary-ink: #47627d;
+	--td-primary-soft: rgba(94, 123, 151, 0.11);
+	--td-primary-border: rgba(94, 123, 151, 0.30);
+	--td-primary-glow: rgba(94, 123, 151, 0.24);
+
+	--bs-primary: #5e7b97;
+	--bs-primary-rgb: 94, 123, 151;
+	--bs-link-color: #47627d;
+	--bs-link-color-rgb: 71, 98, 125;
+	--bs-link-hover-color: #5e7b97;
+	--bs-link-hover-color-rgb: 94, 123, 151;
+
+	--td-cyan: #0891b2;
+	--td-emerald: #059669;
+	--td-emerald-soft: rgba(5, 150, 105, 0.11);
+	--td-amber-ink: #b45309;
+	--td-amber-soft: rgba(217, 119, 6, 0.11);
+	--td-rose-ink: #be123c;
+	--td-rose-soft: rgba(225, 29, 72, 0.1);
+	--td-violet: #6b7f8c;
+	--td-violet-soft: rgba(107, 127, 140, 0.12);
+	--td-code-bg: #f8fafc;
+	--td-code-panel-bg: #0f172a;
+	--td-code-panel-ink: #e2e8f0;
+
+	--td-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+	--td-shadow-md: 0 8px 20px rgba(15, 23, 42, 0.06);
+	--td-sidebar-shadow: 2px 0 12px rgba(0, 0, 0, 0.04);
+
+	/* 画布与节点专用语义变量（供 SVG / D3 / Drawflow 通过 TradeTheme 读取） */
+	--td-canvas-bg: #f4f5f3;
+	--td-canvas-dot: rgba(140, 149, 158, 0.24);
+	--td-zone-bg: rgba(236, 239, 236, 0.48);
+	--td-zone-border: rgba(163, 171, 178, 0.42);
+	--td-node-bg: #fafaf8;
+	--td-node-bg-end: #f3f5f7;
+	--td-node-border: #d5dce3;
+	--td-track-dashed: #cbd2d9;
+	--td-deal: #6c87a3;
+	--td-ma: #6b7f8c;
+	--td-scrollbar-thumb: rgba(148, 163, 184, 0.34);
+	--td-scrollbar-thumb-hover: rgba(94, 123, 151, 0.56);
+}
+
+.pr-root .recalculating {
+	min-height: 0 !important;
+	opacity: 1 !important;
+}
+
+.pr-root .recalculating > *:not(.recalculating) {
+	opacity: 1 !important;
+	transition: none !important;
+}

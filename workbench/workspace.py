@@ -93,7 +93,7 @@ def register(wb: Workbench) -> None:
         content.set(result)
         ui.modal_show(
             ui.modal(
-                ui.output_ui("workspace_files"),
+                ui.output_ui("pr_workspace_files"),
                 title=f"项目文件 · {base.name or base}",
                 size="xl",
                 easy_close=True,
@@ -103,22 +103,22 @@ def register(wb: Workbench) -> None:
         )
 
     @reactive.effect
-    @reactive.event(input.workspace_open)
+    @reactive.event(input.pr_workspace_open)
     async def open_workspace() -> None:
         await show_workspace()
 
     @reactive.effect
-    @reactive.event(input.workspace_written)
+    @reactive.event(input.pr_workspace_written)
     async def open_written_file() -> None:
-        await show_workspace(str(input.workspace_written() or ""))
+        await show_workspace(str(input.pr_workspace_written() or ""))
 
     @reactive.effect
-    @reactive.event(input.workspace_item)
+    @reactive.event(input.pr_workspace_item)
     async def open_item() -> None:
         base = root.get()
         if base is None:
             return
-        relative = str(input.workspace_item() or "")
+        relative = str(input.pr_workspace_item() or "")
         try:
             await asyncio.to_thread(mounted_root, str(base))
             path = await asyncio.to_thread(project_path, base, relative)
@@ -133,12 +133,12 @@ def register(wb: Workbench) -> None:
             content.set(("text", str(error)))
 
     @reactive.effect
-    @reactive.event(input.workspace_changes)
+    @reactive.event(input.pr_workspace_changes)
     async def changes() -> None:
         base = root.get()
         if base is None:
             return
-        relative = selected.get() if input.workspace_changes() == "file" else ""
+        relative = selected.get() if input.pr_workspace_changes() == "file" else ""
         try:
             await asyncio.to_thread(mounted_root, str(base))
             result = await asyncio.to_thread(git_view, base, relative)
@@ -147,9 +147,9 @@ def register(wb: Workbench) -> None:
         content.set(("text", result))
 
     @reactive.effect
-    @reactive.event(input.workspace_selected)
+    @reactive.event(input.pr_workspace_selected)
     async def select_opened_file() -> None:
-        relative = str(input.workspace_selected() or "")
+        relative = str(input.pr_workspace_selected() or "")
         base = root.get()
         if base is None or relative == selected.get() or relative not in opened.get():
             return
@@ -164,7 +164,7 @@ def register(wb: Workbench) -> None:
         return Path(selected.get()).name or "file"
 
     @render.download(filename=download_name)
-    def workspace_download() -> str:
+    def pr_workspace_download() -> str:
         base = root.get()
         relative = selected.get()
         if base is None or not relative:
@@ -175,7 +175,7 @@ def register(wb: Workbench) -> None:
         return str(path)
 
     @render.ui
-    def workspace_files() -> Any:
+    def pr_workspace_files() -> Any:
         directory = folder.get()
         mode, text = content.get()
         label = selected.get()
@@ -200,23 +200,23 @@ def register(wb: Workbench) -> None:
                     )
                     for path in tabs
                 ],
-                id="workspace_selected",
+                id="pr_workspace_selected",
                 selected=label,
             )
         parent = Path(directory).parent.as_posix()
         return ui.div(
             ui.div(
                 event_button(
-                    "上一级", "workspace_item", "" if parent == "." else parent
+                    "上一级", "pr_workspace_item", "" if parent == "." else parent
                 )
                 if directory
                 else None,
                 ui.tags.code(directory or "/"),
-                event_button("项目变更", "workspace_changes", "project"),
-                event_button("文件差异", "workspace_changes", "file")
+                event_button("项目变更", "pr_workspace_changes", "project"),
+                event_button("文件差异", "pr_workspace_changes", "file")
                 if selected.get()
                 else None,
-                ui.download_link("workspace_download", "下载文件")
+                ui.download_link("pr_workspace_download", "下载文件")
                 if selected.get()
                 else None,
                 class_="workspace-tools",
@@ -226,21 +226,24 @@ def register(wb: Workbench) -> None:
                     *[
                         event_button(
                             ("▸ " if is_dir else "") + name,
-                            "workspace_item",
+                            "pr_workspace_item",
                             (Path(directory) / name).as_posix(),
                         )
                         for name, is_dir in files.get()
                     ],
-                    ui.div("此目录为空", class_="workspace-empty") if not files.get() else None,
+                    ui.div("此目录为空", class_="workspace-empty")
+                    if not files.get()
+                    else None,
                     class_="workspace-list",
                 ),
                 ui.div(ui.strong(selected.get()), body, class_="workspace-preview"),
                 class_="workspace-grid",
             ),
+            class_="pr-workspace-modal",
         )
 
     @reactive.effect
-    @reactive.event(input.branch_open)
+    @reactive.event(input.pr_branch_open)
     async def open_branches() -> None:
         sid = str(wb.read(wb.active_sid) or "")
         if not sid or sid.startswith("draft:"):
@@ -264,12 +267,12 @@ def register(wb: Workbench) -> None:
                     ),
                     event_button(
                         "从这里继续",
-                        "branch_continue",
+                        "pr_branch_continue",
                         json.dumps([sid, node["id"], True]),
                     ),
                     event_button(
                         "编辑这条消息",
-                        "branch_continue",
+                        "pr_branch_continue",
                         json.dumps([sid, node["id"], False]),
                     )
                     if node["role"] == "user"
@@ -280,7 +283,9 @@ def register(wb: Workbench) -> None:
             )
         ui.modal_show(
             ui.modal(
-                ui.div(*rows, class_="branch-list") if rows else "此会话暂无可分叉历史",
+                ui.div(*rows, class_="branch-list pr-branch-list")
+                if rows
+                else ui.div("此会话暂无可分叉历史", class_="pr-branch-list"),
                 title="会话分支",
                 size="l",
                 easy_close=True,
@@ -289,10 +294,10 @@ def register(wb: Workbench) -> None:
         )
 
     @reactive.effect
-    @reactive.event(input.branch_continue)
+    @reactive.event(input.pr_branch_continue)
     async def continue_branch() -> None:
         try:
-            sid, entry, through = json.loads(str(input.branch_continue()))
+            sid, entry, through = json.loads(str(input.pr_branch_continue()))
             if wb.runtime.is_generating(sid):
                 raise ValueError("请等当前回合结束")
             source = data.get(native_thread_id(sid))
@@ -305,15 +310,15 @@ def register(wb: Workbench) -> None:
             await wb.activate(provider_sid(PROVIDER, branch.id))
             if draft:
                 await session.send_custom_message(
-                    "workbench_insert", {"text": draft, "replace": True}
+                    "pr_insert", {"text": draft, "replace": True}
                 )
         except (OSError, ValueError, TypeError, RuntimeError) as error:
             wb.list_status.set(f"分叉失败：{error}")
 
     @reactive.effect
-    @reactive.event(input.completion_query)
+    @reactive.event(input.pr_completion_query)
     async def complete() -> None:
-        payload = input.completion_query()
+        payload = input.pr_completion_query()
         if not isinstance(payload, dict):
             return
         token = str(payload.get("token") or "")[:240]
@@ -346,6 +351,6 @@ def register(wb: Workbench) -> None:
         except failures:
             items = []
         await session.send_custom_message(
-            "workbench_completions",
+            "pr_completions",
             {"sequence": payload.get("sequence"), "items": items},
         )
