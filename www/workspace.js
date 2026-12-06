@@ -52,13 +52,50 @@
 		input.focus();
 		close();
 	}
+	function attachmentField() {
+		return document.querySelector(
+			'#pr_chat_attachments[type="file"], #pr_chat_attachments input[type="file"]',
+		);
+	}
+	function appendAttachmentFiles(rawFiles) {
+		const input = attachmentField();
+		if (!input || !rawFiles?.length || typeof DataTransfer === "undefined") return;
+		const dt = new DataTransfer();
+		for (const existing of Array.from(input.files || [])) {
+			if (dt.items.length >= 6) break;
+			dt.items.add(existing);
+		}
+		const stamp = new Date()
+			.toTimeString()
+			.slice(0, 8)
+			.replace(/:/g, "");
+		let seq = 1;
+		for (const file of Array.from(rawFiles)) {
+			if (dt.items.length >= 6) break;
+			if (file.type?.startsWith("image/") && (!file.name || /^image\.\w+$/i.test(file.name))) {
+				const ext = (file.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "") || "png";
+				const named = new File([file], `screenshot_${stamp}_${seq++}.${ext}`, {
+					type: file.type,
+					lastModified: file.lastModified || Date.now(),
+				});
+				dt.items.add(named);
+			} else {
+				dt.items.add(file);
+			}
+		}
+		input.files = dt.files;
+		input.dispatchEvent(new Event("change", { bubbles: true }));
+		window.PiRustAgent?.syncComposeUi?.();
+	}
 	function submit() {
 		const input = field();
 		const text = input?.value || "";
-		const uploads = document.querySelector(
-			'#pr_chat_attachments input[type="file"]',
-		);
-		if (!text.trim() && !uploads?.files?.length) return;
+		const uploads = attachmentField();
+		const hasChips =
+			document.querySelectorAll(
+				".pr-root .nb-composer-img-item, .pr-root .attachment-chip",
+			).length > 0;
+		if (!text.trim() && !uploads?.files?.length && !hasChips) return;
 		close();
 		const id = ++sequence;
 		if (
@@ -497,11 +534,14 @@
 					return;
 				}
 			}
-			if (event.key === "Escape" && event.target.closest?.(".pr-root .search-panel.active")) {
-				event.preventDefault();
-				const button = document.getElementById("pr_toggle_search");
-				button?.focus();
-				button?.click();
+			if (event.key === "Escape" && event.target?.id === "pr_thread_search") {
+				if (event.target.value) {
+					event.preventDefault();
+					event.target.value = "";
+					event.target.dispatchEvent(new Event("input", { bubbles: true }));
+				} else {
+					event.target.blur();
+				}
 				return;
 			}
 			const grip = event.target.closest?.(`.pr-root ${gripSelector}`);
@@ -521,17 +561,6 @@
 				.on("shiny:connected shiny:disconnected", () => { saving = false; finishDrag(); })
 				.on("shiny:value", (event) => {
 					const host = event.target;
-					if (host?.id === "pr_search_panel") {
-						requestAnimationFrame(() => {
-							const button = document.getElementById("pr_toggle_search");
-							if (!button) return;
-							const opened = host.querySelector(".search-panel.active");
-							const wasOpen = button.getAttribute("aria-expanded") === "true";
-							button.setAttribute("aria-expanded", String(Boolean(opened)));
-							if (opened && !wasOpen) opened.querySelector("input")?.focus();
-						});
-						return;
-					}
 					if (host?.id !== "pr_sidebar_threads" || (!drag && !saving)) return;
 					const previous = host.querySelector(".sidebar-scroll");
 					const top = previous?.scrollTop || 0;
@@ -599,8 +628,42 @@
 				close();
 			}
 			const status = document.getElementById("pr-workbench-queue");
-			if (status)
-				status.textContent = message.queued ? `排队 ${message.queued} 条` : "";
+			if (status) {
+				const items = Array.isArray(message.queued_items)
+					? message.queued_items
+					: [];
+				status.replaceChildren();
+				if (items.length) {
+					const title = document.createElement("span");
+					title.className = "pr-queue-title";
+					title.textContent = `等待队列 (${items.length}/5)`;
+					status.append(title);
+					for (const item of items) {
+						const chip = document.createElement("span");
+						chip.className = "pr-queue-chip";
+						if (item.thumb) {
+							const thumb = document.createElement("img");
+							thumb.className = "pr-queue-chip-thumb";
+							thumb.src = item.thumb;
+							thumb.alt = "";
+							chip.append(thumb);
+						}
+						const label = document.createElement("span");
+						label.className = "pr-queue-chip-text";
+						label.textContent = item.label || "";
+						label.title = item.label || "";
+						const removeBtn = document.createElement("button");
+						removeBtn.type = "button";
+						removeBtn.className = "pr-queue-chip-remove";
+						removeBtn.title = "取消此排队消息";
+						removeBtn.setAttribute("aria-label", "取消此排队消息");
+						removeBtn.setAttribute("data-pr-queue-remove", String(item.idx ?? 0));
+						removeBtn.textContent = "×";
+						chip.append(label, removeBtn);
+						status.append(chip);
+					}
+				}
+			}
 		});
 		shiny.addCustomMessageHandler("pr_submitted", (message) => {
 			if (message.sequence !== pending?.id) return;
@@ -670,8 +733,50 @@
 			);
 		});
 		document.addEventListener("change", (event) => {
-			if (event.target.closest?.("#pr_chat_attachments"))
+			if (
+				event.target?.id === "pr_chat_attachments" ||
+				event.target?.closest?.("#pr_chat_attachments")
+			) {
 				window.PiRustAgent?.syncComposeUi?.();
+			}
+		});
+		document.addEventListener("paste", (event) => {
+			const input = field();
+			if (!input || event.target !== input) return;
+			const items = Array.from(event.clipboardData?.items || []);
+			const files = items
+				.filter((item) => item.kind === "file")
+				.map((item) => item.getAsFile())
+				.filter(Boolean);
+			if (!files.length) return;
+			const hasText = items.some((item) => item.kind === "string" && item.type === "text/plain");
+			if (!hasText) event.preventDefault();
+			appendAttachmentFiles(files);
+		});
+		document.addEventListener("dragover", (event) => {
+			const shell = event.target?.closest?.(".pr-root .chat-compose-shell");
+			if (!shell) return;
+			const types = Array.from(event.dataTransfer?.types || []);
+			if (!types.includes("Files")) return;
+			event.preventDefault();
+			shell.querySelector(".chat-compose-card")?.classList.add("is-drag-over");
+		});
+		document.addEventListener("dragleave", (event) => {
+			const box = event.target?.closest?.(".pr-root .chat-compose-card");
+			if (!box) return;
+			if (!box.contains(event.relatedTarget)) {
+				box.classList.remove("is-drag-over");
+			}
+		});
+		document.addEventListener("drop", (event) => {
+			const shell = event.target?.closest?.(".pr-root .chat-compose-shell");
+			if (!shell) return;
+			const box = shell.querySelector(".chat-compose-card");
+			box?.classList.remove("is-drag-over");
+			const files = Array.from(event.dataTransfer?.files || []);
+			if (!files.length) return;
+			event.preventDefault();
+			appendAttachmentFiles(files);
 		});
 		document.addEventListener(
 			"keydown",
@@ -709,12 +814,246 @@
 		});
 		bindSidebar(shiny);
 		bindSettings(shiny);
+		bindFileTreeWorkspace(shiny);
 
 		document.addEventListener("selectionchange", () => {
 			clearTimeout(quoteTimer);
 			quoteTimer = setTimeout(showQuoteButton, 120);
 		});
 		window.addEventListener("scroll", removeQuoteButton, true);
+	}
+
+	// 侧栏「对话 / 文件树」切换、目录树点击与右键复制路径、分栏拖拽与在线保存。
+	function bindFileTreeWorkspace(shiny) {
+		const SPLIT_STORAGE_KEY = "pr.workbench.splitPct";
+		const clampSplit = (pct) => Math.min(72, Math.max(25, pct));
+
+		function applySavedSplit() {
+			const main = document.querySelector(".pr-root .pr-main");
+			if (!main) return;
+			try {
+				const raw = parseFloat(localStorage.getItem(SPLIT_STORAGE_KEY) || "");
+				if (Number.isFinite(raw)) {
+					main.style.setProperty("--pr-split-left", `${clampSplit(raw).toFixed(2)}%`);
+				}
+			} catch {
+				/* Storage may be unavailable. */
+			}
+		}
+		applySavedSplit();
+
+		function setSideMode(mode, notify = true) {
+			const next = mode === "files" ? "files" : "chat";
+			const shell = document.querySelector(".pr-root .pr-shell");
+			if (!shell) return;
+			shell.dataset.sideMode = next;
+			for (const btn of shell.querySelectorAll("[data-pr-side-mode]")) {
+				const active = btn.dataset.prSideMode === next;
+				btn.classList.toggle("is-active", active);
+				btn.setAttribute("aria-pressed", String(active));
+			}
+			for (const pane of shell.querySelectorAll("[data-pr-side-pane]")) {
+				const show = pane.dataset.prSidePane === next;
+				pane.hidden = !show;
+				if (show && window.jQuery) {
+					window.jQuery(pane).trigger("shown");
+				}
+			}
+			const reader = document.getElementById("pr_file_reader_pane");
+			const handle = document.getElementById("pr_split_handle");
+			if (reader) {
+				reader.hidden = next !== "files";
+				if (next === "files" && window.jQuery) {
+					window.jQuery(reader).trigger("shown");
+				}
+			}
+			if (handle) handle.hidden = next !== "files";
+			applySavedSplit();
+			if (notify) {
+				shiny.setInputValue("pr_side_mode", next, { priority: "event" });
+			}
+		}
+
+		function copyText(text) {
+			if (!text) return Promise.resolve(false);
+			if (navigator.clipboard?.writeText) {
+				return navigator.clipboard.writeText(text).then(
+					() => true,
+					() => fallbackCopy(text),
+				);
+			}
+			return Promise.resolve(fallbackCopy(text));
+		}
+
+		function fallbackCopy(text) {
+			try {
+				const ta = document.createElement("textarea");
+				ta.value = text;
+				ta.setAttribute("readonly", "");
+				ta.style.position = "fixed";
+				ta.style.opacity = "0";
+				document.body.appendChild(ta);
+				ta.select();
+				const ok = document.execCommand("copy");
+				ta.remove();
+				return ok;
+			} catch {
+				return false;
+			}
+		}
+
+		function closeContextMenu() {
+			const menu = document.getElementById("pr-ft-context-menu");
+			if (menu) menu.hidden = true;
+		}
+
+		function openContextMenu(row, clientX, clientY) {
+			const menu = document.getElementById("pr-ft-context-menu");
+			if (!menu || !row) return;
+			menu.dataset.absPath = row.dataset.absPath || "";
+			menu.dataset.rel = row.dataset.rel || "";
+			menu.hidden = false;
+			const rect = menu.getBoundingClientRect();
+			const left = Math.min(clientX, Math.max(8, window.innerWidth - rect.width - 8));
+			const top = Math.min(clientY, Math.max(8, window.innerHeight - rect.height - 8));
+			menu.style.left = `${left}px`;
+			menu.style.top = `${top}px`;
+		}
+
+		function submitEditorSave() {
+			const box = document.getElementById("pr_ft_edit_text");
+			if (!box) return;
+			shiny.setInputValue(
+				"pr_ft_save_payload",
+				{ rel: box.dataset.ftRel || "", content: box.value || "" },
+				{ priority: "event" },
+			);
+		}
+
+		shiny.addCustomMessageHandler("pr_side_mode_set", (msg) => {
+			if (msg && msg.mode) setSideMode(msg.mode, false);
+		});
+
+		document.addEventListener("click", (event) => {
+			const root = event.target.closest?.(".pr-root");
+			if (!root) {
+				closeContextMenu();
+				return;
+			}
+
+			const ctxBtn = event.target.closest?.("#pr-ft-context-menu [data-pr-ft-ctx-op]");
+			if (ctxBtn) {
+				const menu = document.getElementById("pr-ft-context-menu");
+				const op = ctxBtn.dataset.prFtCtxOp;
+				const absPath = menu?.dataset.absPath || "";
+				closeContextMenu();
+				if (op === "copy_abs" && absPath) {
+					copyText(absPath).then((ok) => {
+						if (ok) shiny.setInputValue("pr_ft_copied", absPath, { priority: "event" });
+					});
+				}
+				return;
+			}
+
+			closeContextMenu();
+
+			const modeBtn = event.target.closest?.("[data-pr-side-mode]");
+			if (modeBtn) {
+				setSideMode(modeBtn.dataset.prSideMode, true);
+				return;
+			}
+
+			const saveBtn = event.target.closest?.("[data-pr-ft-save]");
+			if (saveBtn) {
+				submitEditorSave();
+				return;
+			}
+
+			const vrow = event.target.closest?.(".pr-root .vtree .vt-row[data-rel]");
+			if (vrow) {
+				const rel = vrow.dataset.rel || "";
+				if (vrow.dataset.dir === "1") {
+					shiny.setInputValue("pr_ft_toggle", rel, { priority: "event" });
+				} else {
+					const tree = vrow.closest(".vtree");
+					if (tree) {
+						tree.querySelectorAll(".vt-file.active").forEach((el) => el.classList.remove("active"));
+					}
+					vrow.classList.add("active");
+					shiny.setInputValue("pr_ft_open", rel, { priority: "event" });
+				}
+			}
+		});
+
+		document.addEventListener("contextmenu", (event) => {
+			const vrow = event.target.closest?.(".pr-root .vtree .vt-row[data-abs-path]");
+			if (!vrow) return;
+			event.preventDefault();
+			openContextMenu(vrow, event.clientX, event.clientY);
+		});
+
+		document.addEventListener(
+			"keydown",
+			(event) => {
+				if (event.key === "Escape") closeContextMenu();
+				if (
+					event.target?.id === "pr_ft_edit_text" &&
+					(event.ctrlKey || event.metaKey) &&
+					event.key.toLowerCase() === "s"
+				) {
+					event.preventDefault();
+					submitEditorSave();
+				}
+			},
+			true,
+		);
+
+		window.addEventListener("scroll", closeContextMenu, true);
+
+		// 分栏分隔条拖拽调节左右宽度
+		let splitDrag = null;
+		document.addEventListener("pointerdown", (event) => {
+			const handle = event.target.closest?.("#pr_split_handle");
+			if (!handle || !event.isPrimary || event.button !== 0) return;
+			const main = handle.closest(".pr-main");
+			if (!main) return;
+			try {
+				handle.setPointerCapture(event.pointerId);
+			} catch {
+				return;
+			}
+			event.preventDefault();
+			splitDrag = { handle, main, pointerId: event.pointerId, lastPct: 50 };
+			handle.classList.add("is-dragging");
+			document.body.style.userSelect = "none";
+		});
+
+		document.addEventListener("pointermove", (event) => {
+			if (!splitDrag || splitDrag.pointerId !== event.pointerId) return;
+			const rect = splitDrag.main.getBoundingClientRect();
+			if (rect.width <= 0) return;
+			const pct = clampSplit(((event.clientX - rect.left) / rect.width) * 100);
+			splitDrag.lastPct = pct;
+			splitDrag.main.style.setProperty("--pr-split-left", `${pct.toFixed(2)}%`);
+		});
+
+		function endSplitDrag(event) {
+			if (!splitDrag || (event && splitDrag.pointerId !== event.pointerId)) return;
+			const { handle, lastPct, pointerId } = splitDrag;
+			splitDrag = null;
+			handle.classList.remove("is-dragging");
+			document.body.style.userSelect = "";
+			if (handle.hasPointerCapture?.(pointerId)) {
+				handle.releasePointerCapture(pointerId);
+			}
+			try {
+				localStorage.setItem(SPLIT_STORAGE_KEY, String(lastPct.toFixed(2)));
+			} catch {
+				/* Storage may be unavailable. */
+			}
+		}
+		document.addEventListener("pointerup", endSplitDrag);
+		document.addEventListener("pointercancel", endSplitDrag);
 	}
 	if (document.readyState === "loading") {
 		document.addEventListener("DOMContentLoaded", bind, { once: true });

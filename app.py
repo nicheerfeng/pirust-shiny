@@ -17,6 +17,7 @@ from typing import Any
 from shiny import App, Inputs, Outputs, Session
 
 from workbench import config, data, handlers, settings
+from workbench.api import register as register_attachment_api
 from workbench.agent import PirustService
 from workbench.config import ensure_default_project, public_catalog
 from workbench.kernel import ASSET_DIR, DEFAULT_CWD, THREAD_LIST_LIMIT, WORKSPACE, prepare
@@ -38,11 +39,14 @@ class WebConfig:
 def load_config() -> WebConfig:
     values = config.defaults()
     _, default_model, default_thinking = PirustService.ui_options()
+    root = Path(config.service_root())
     cwd = values.get("cwd")
-    if not cwd or not Path(cwd).is_dir():
-        mounted = config.project_paths()
-        if mounted and Path(mounted[0]).is_dir():
-            cwd = mounted[0]
+    if not cwd or not Path(cwd).is_dir() or not config.is_in_service_root(str(cwd), root):
+        visible_projects, _ = config.split_projects_by_service_root()
+        if visible_projects and Path(visible_projects[0]["path"]).is_dir():
+            cwd = visible_projects[0]["path"]
+        elif root.is_dir():
+            cwd = str(root)
         elif DEFAULT_CWD.is_dir():
             cwd = str(DEFAULT_CWD)
         else:
@@ -122,3 +126,4 @@ app = App(
     static_assets=ASSET_DIR,
 )
 app.on_shutdown(_on_shutdown)
+register_attachment_api(app.starlette_app)

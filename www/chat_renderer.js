@@ -71,22 +71,63 @@
 	}
 	function formatElapsed(seconds) {
 		const total = Math.max(0, Math.floor(seconds || 0));
+		if (total < 1) return "";
 		const minutes = Math.floor(total / 60);
 		const rest = total % 60;
 		return minutes
-			? minutes + "m " + String(rest).padStart(2, "0") + "s"
-			: total + "s";
+			? rest ? minutes + "分" + rest + "秒" : minutes + "分"
+			: total + "秒";
 	}
 	function refreshProcessTimers() {
 		document
-			.querySelectorAll(".pr-root .nb-process-card.is-live[data-started-at]")
-			.forEach((card) => {
-				const startedAt = Number(card.getAttribute("data-started-at") || "");
-				const state = card.querySelector(".nb-process-state");
-				if (!state || !Number.isFinite(startedAt)) return;
-				state.textContent =
-					"running " + formatElapsed(Date.now() / 1000 - startedAt);
+			.querySelectorAll(".pr-root .nb-turn-process.is-live[data-started-at]")
+			.forEach((box) => {
+				const startedAt = Number(box.getAttribute("data-started-at") || "");
+				const meta = box.querySelector("[data-pr-timer-elapsed]");
+				if (!meta || !Number.isFinite(startedAt)) return;
+				const steps = Number(box.getAttribute("data-step-count") || "0");
+				const tools = Number(box.getAttribute("data-tool-count") || "0");
+				const parts = [steps + " 个步骤"];
+				if (tools > 0) parts.push(tools + " 次工具调用");
+				const elapsed = formatElapsed(Date.now() / 1000 - startedAt);
+				if (elapsed) parts.push("用时 " + elapsed);
+				meta.textContent = parts.join(" · ");
 			});
+	}
+	function captureDetailsState(container) {
+		const turnOpen = new Set();
+		const stepOpen = new Set();
+		if (!container) return { turnOpen, stepOpen };
+		container.querySelectorAll(".nb-turn-disclosure[open]").forEach((el) => {
+			const turn = el.closest(".nb-turn-process[data-turn-id]");
+			const tid = turn ? turn.getAttribute("data-turn-id") : "";
+			if (tid) turnOpen.add(tid);
+		});
+		container.querySelectorAll("details[data-step-id][open]").forEach((el) => {
+			const sid = el.getAttribute("data-step-id");
+			if (sid) stepOpen.add(sid);
+		});
+		return { turnOpen, stepOpen };
+	}
+	function restoreDetailsState(container, snapshot) {
+		if (!container || !snapshot) return;
+		container.querySelectorAll(".nb-turn-disclosure").forEach((el) => {
+			const turn = el.closest(".nb-turn-process[data-turn-id]");
+			const tid = turn ? turn.getAttribute("data-turn-id") : "";
+			if (tid && snapshot.turnOpen.has(tid)) el.open = true;
+		});
+		container.querySelectorAll("details[data-step-id]").forEach((el) => {
+			const sid = el.getAttribute("data-step-id");
+			if (sid && snapshot.stepOpen.has(sid)) el.open = true;
+		});
+	}
+	function scrollTickerWindows(root) {
+		if (!root) return;
+		requestAnimationFrame(() => {
+			root.querySelectorAll(".nb-ticker-window").forEach((win) => {
+				win.scrollTop = win.scrollHeight;
+			});
+		});
 	}
 	function getHost(id) {
 		return document.getElementById(id || "pr_chat_renderer_host");
@@ -157,6 +198,7 @@
 		}
 		state.el.classList.add("is-active");
 		setPlaceholder(placeholder, "", false);
+		scrollTickerWindows(state.el);
 		requestAnimationFrame(() => {
 			state.el.scrollTop = state.scrollTop || state.el.scrollHeight;
 		});
@@ -218,27 +260,85 @@
 			/^\s*<\s*[a-zA-Z][\w:-]*\b[\s\S]*<\/\s*[a-zA-Z][\w:-]*\s*>\s*$/.test(raw)
 		);
 	}
-	function renderStreamBody(body, raw) {
+	function stripLeadingThink(raw) {
+		const text = String(raw || "");
+		const closed = text.match(/^\s*<(think|thinking)>\s*[\s\S]*?<\/\1>\s*/i);
+		if (closed) return text.slice(closed[0].length);
+		if (/^\s*<(think|thinking)>\b/i.test(text)) return "";
+		return text;
+	}
+	function renderStreamBody(body, raw, allowHtmlPreview = true) {
 		if (!body) return;
-		if (looksLikeHtmlPreview(raw)) {
+		const clean = allowHtmlPreview ? stripLeadingThink(raw) : String(raw || "");
+		if (allowHtmlPreview && looksLikeHtmlPreview(clean)) {
 			body.classList.add("nb-raw-html-stream");
-			body.textContent = raw || "";
+			body.textContent = clean || "";
 			return;
 		}
 		body.classList.remove("nb-raw-html-stream");
 		if (typeof marked !== "undefined") {
-			body.replaceChildren(...markdownContent(raw));
+			body.replaceChildren(...markdownContent(clean));
 			return;
 		}
-		body.textContent = raw || "";
+		body.textContent = clean || "";
+	}
+	function hydratePendingMarkdown(root) {
+		if (!root) return;
+		root.querySelectorAll('.nb-md-body[data-md-pending="1"]').forEach((el) => {
+			const raw = el.textContent || "";
+			el.removeAttribute("data-md-pending");
+			renderStreamBody(el, raw, false);
+		});
 	}
 	function appendHtml(state, html) {
 		const active = state.el.classList.contains("is-active");
 		const keepBottom = active && isNearBottom(state.el);
 		if (state.streamEl && state.streamEl.isConnected) state.streamEl.remove();
 		const box = parseHtml(html);
+		hydratePendingMarkdown(box);
 		while (box.firstChild) state.el.appendChild(box.firstChild);
 		state.streamEl = null;
+		scrollTickerWindows(state.el);
+		if (active && (keepBottom || state.followBottom)) scrollToBottom(state.el);
+		refreshJumpButton(state);
+	}
+	function patchProcess(state, turnId, htmlBlock, clearStream) {
+		const active = state.el.classList.contains("is-active");
+		const keepBottom = active && isNearBottom(state.el);
+		if (clearStream && state.streamEl && state.streamEl.isConnected) {
+			state.streamEl.remove();
+			state.streamEl = null;
+		}
+		const sel = turnId
+			? '.nb-turn[data-turn-id="' + CSS.escape(String(turnId)) + '"]'
+			: "";
+		let turnSection = sel ? state.el.querySelector(sel) : null;
+		if (!turnSection && turnId) {
+			turnSection = document.createElement("section");
+			turnSection.className = "nb-turn";
+			turnSection.dataset.turnId = String(turnId);
+			state.el.appendChild(turnSection);
+		}
+		if (!turnSection) return;
+		const existing = turnSection.querySelector(".nb-turn-process");
+		const snapshot = captureDetailsState(existing || turnSection);
+		if (!htmlBlock) {
+			if (existing) existing.remove();
+			return;
+		}
+		const box = parseHtml(htmlBlock);
+		hydratePendingMarkdown(box);
+		const nextProc = box.querySelector(".nb-turn-process") || box.firstElementChild;
+		if (!nextProc) return;
+		restoreDetailsState(nextProc, snapshot);
+		if (existing) {
+			existing.replaceWith(nextProc);
+		} else {
+			const msg = turnSection.querySelector(".nb-msg-assistant");
+			if (msg) turnSection.insertBefore(nextProc, msg);
+			else turnSection.appendChild(nextProc);
+		}
+		scrollTickerWindows(nextProc);
 		if (active && (keepBottom || state.followBottom)) scrollToBottom(state.el);
 		refreshJumpButton(state);
 	}
@@ -270,7 +370,12 @@
 				body.className = "nb-msg-body nb-streaming";
 				msg.appendChild(meta);
 				msg.appendChild(body);
-				state.el.appendChild(msg);
+				const turnBox = turnId
+					? state.el.querySelector(
+							'.nb-turn[data-turn-id="' + CSS.escape(String(turnId)) + '"]',
+						)
+					: null;
+				(turnBox || state.el).appendChild(msg);
 				state.streamEl = msg;
 			}
 		}
@@ -285,7 +390,7 @@
 				if (state.streamEl && state.streamEl.isConnected) {
 					delete state.streamEl.dataset.rafPending;
 					const raw = state.streamEl.dataset.rawText || "";
-					renderStreamBody(body, raw);
+					renderStreamBody(body, raw, true);
 				}
 			});
 		}
@@ -300,6 +405,7 @@
 				: state.el.querySelector('[data-streaming="1"]');
 		if (html) {
 			const box = parseHtml(html);
+			hydratePendingMarkdown(box);
 			const nextNode = box.firstElementChild;
 			if (current && nextNode) {
 				current.replaceWith(nextNode);
@@ -325,7 +431,7 @@
 				delete current.dataset.rafPending;
 				current.removeAttribute("data-streaming");
 				body.classList.remove("nb-streaming");
-				renderStreamBody(body, current.dataset.rawText);
+				renderStreamBody(body, current.dataset.rawText, true);
 			}
 		} else if (current) {
 			current.remove();
@@ -386,9 +492,17 @@
 		if (textarea) textarea.readOnly = !composeState.writable;
 		const ready = composeState.writable && composeState.connected;
 		const uploads = document.querySelector(
-			'#pr_chat_attachments input[type="file"]',
+			'#pr_chat_attachments[type="file"], #pr_chat_attachments input[type="file"]',
 		);
-		const hasDraft = !!(textarea?.value.trim() || uploads?.files?.length);
+		const hasPreviewChips =
+			document.querySelectorAll(
+				".pr-root .nb-composer-img-item, .pr-root .attachment-chip",
+			).length > 0;
+		const hasDraft = !!(
+			textarea?.value.trim() ||
+			uploads?.files?.length ||
+			hasPreviewChips
+		);
 		const waiting = !!composeState.waiting;
 		const generating = !!composeState.generating;
 		button.disabled = waiting
@@ -526,6 +640,24 @@
 			return;
 		}
 		registered = true;
+		if (!window.__prTimelineClicksBound) {
+			window.__prTimelineClicksBound = true;
+			document.addEventListener("click", (event) => {
+				const expandBtn = event.target.closest?.(".pr-root [data-ticker-expand]");
+				if (expandBtn) {
+					const proc = expandBtn.closest(".nb-turn-process");
+					const disclosure = proc ? proc.querySelector(".nb-turn-disclosure") : null;
+					if (disclosure) disclosure.open = true;
+					return;
+				}
+				const fileLinkInSummary = event.target.closest?.(
+					".pr-root summary [data-workspace-file]",
+				);
+				if (fileLinkInSummary) {
+					event.preventDefault();
+				}
+			});
+		}
 		window.Shiny.addCustomMessageHandler("pr_chat_renderer", (msg) => {
 			autosizeComposer();
 			const host = getHost(msg.host_id);
@@ -538,10 +670,24 @@
 			if (!msg.sid) return;
 			const state = ensureThread(msg.sid, host);
 			if (msg.op === "hydrate") {
-				state.el.replaceChildren(...Array.from(parseHtml(msg.html).childNodes));
+				const snapshot = captureDetailsState(state.el);
+				const box = parseHtml(msg.html);
+				hydratePendingMarkdown(box);
+				restoreDetailsState(box, snapshot);
+				state.el.replaceChildren(...Array.from(box.childNodes));
 				state.streamEl = null;
+				scrollTickerWindows(state.el);
 				if (state.el.classList.contains("is-active") || state.followBottom)
 					scrollToBottom(state.el);
+				return;
+			}
+			if (msg.op === "process_patch") {
+				patchProcess(
+					state,
+					msg.turn_id || "",
+					msg.html || "",
+					!!msg.clear_stream,
+				);
 				return;
 			}
 			if (msg.op === "append") {

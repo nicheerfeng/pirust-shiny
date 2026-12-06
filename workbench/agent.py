@@ -390,6 +390,7 @@ class PirustService:
 
         images = await asyncio.to_thread(load_images, image_paths or [])
         self._assistant_text = ""
+        self._thinking_text = ""
         self._turn = asyncio.get_running_loop().create_future()
         try:
             await conn.request("prompt", message=prompt, images=images)
@@ -405,16 +406,38 @@ class PirustService:
                     raise RuntimeError(str(event.get("error") or "运行器已断开"))
                 if kind == "message_update":
                     delta = event.get("assistantMessageEvent") or {}
-                    if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                        chunk = str(delta.get("delta") or "")
-                        if chunk:
-                            self._assistant_text += chunk
-                            yield "delta", chunk
+                    if isinstance(delta, dict):
+                        dtype = delta.get("type")
+                        if dtype == "text_delta":
+                            chunk = str(delta.get("delta") or "")
+                            if chunk:
+                                self._assistant_text += chunk
+                                yield "delta", chunk
+                        elif dtype == "thinking_delta":
+                            chunk = str(delta.get("delta") or "")
+                            if chunk:
+                                self._thinking_text += chunk
+                                yield "thinking", chunk
+                        elif dtype == "thinking_end":
+                            content = str(
+                                delta.get("content") or delta.get("thinking") or ""
+                            )
+                            if content and not self._thinking_text:
+                                self._thinking_text = content
                 elif kind == "message_end":
                     message = event.get("message") or {}
                     if isinstance(message, dict) and message.get("role") == "assistant":
-                        text, _, _ = message_blocks(message)
-                        if text:
+                        text, thinking, tools = message_blocks(message)
+                        thinking_body = (thinking or self._thinking_text).strip()
+                        if thinking_body:
+                            yield "thinking_done", thinking_body
+                        self._thinking_text = ""
+                        if tools:
+                            narrative = (text or self._assistant_text).strip()
+                            if narrative:
+                                yield "narrative", narrative
+                            self._assistant_text = ""
+                        elif text:
                             self._assistant_text = text
                         usage = message.get("usage")
                         if isinstance(usage, dict):
@@ -426,6 +449,13 @@ class PirustService:
                             }
                 elif kind in {"tool_execution_start", "tool_execution_end"}:
                     starting = kind == "tool_execution_start"
+                    if starting:
+                        if self._thinking_text.strip():
+                            yield "thinking_done", self._thinking_text.strip()
+                            self._thinking_text = ""
+                        if self._assistant_text.strip():
+                            yield "narrative", self._assistant_text.strip()
+                            self._assistant_text = ""
                     name = str(event.get("toolName") or "工具")
                     yield (
                         "tool",

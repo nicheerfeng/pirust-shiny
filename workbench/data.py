@@ -331,21 +331,37 @@ def message_items(message: dict) -> list[dict]:
     if role not in {"user", "assistant"}:
         return []
     text, _, _ = message_blocks(message)
+    ref_files: list[dict[str, str]] = []
+    if role == "user" and text:
+        text, ref_files = _split_upload_refs(text)
     images: list[dict] = []
     content = message.get("content")
     if isinstance(content, list):
+        img_idx = 0
         for block in content:
             if isinstance(block, dict) and block.get("type") == "image":
-                images.append({"name": "图片", "kind": "image", "url": "", "path": ""})
-    if not text and not images:
+                img_idx += 1
+                b64 = str(block.get("data") or "").strip()
+                mime = str(block.get("mimeType") or "image/png").strip() or "image/png"
+                url = f"data:{mime};base64,{b64}" if b64 else ""
+                images.append(
+                    {
+                        "name": f"图片 {img_idx}",
+                        "kind": "image",
+                        "url": url,
+                        "path": "",
+                    }
+                )
+    attachments = [*images, *ref_files]
+    if not text.strip() and not attachments:
         return []
     item: dict[str, Any] = {
         "role": role,
-        "text": text or f"[{len(images)} 张图片]",
+        "text": text,
         "status": "done",
     }
-    if images:
-        item["attachments"] = images
+    if attachments:
+        item["attachments"] = attachments
     return [item]
 
 
@@ -592,13 +608,49 @@ def before_prompt(
     raise ValueError("这条用户消息已不在当前分支，请重新打开会话后再试")
 
 
+def _extract_attachment_ref(line: str) -> tuple[str, str] | None:
+    clean = str(line or "").strip()
+    if not clean.startswith("- "):
+        return None
+    body = clean[2:].strip()
+    label, separator, filename = body.rpartition(" → ")
+    raw_path = filename.strip() if separator else body
+    if not raw_path:
+        return None
+    try:
+        target = Path(raw_path)
+        if not target.is_relative_to(ATTACHMENTS):
+            return None
+    except (ValueError, OSError):
+        return None
+    return (label.strip() or target.name or raw_path, raw_path)
+
+
 def is_attachment_reference(line: str) -> bool:
-    _, separator, filename = line.rpartition(" → ")
-    return bool(
-        separator
-        and line.startswith("- ")
-        and Path(filename).is_relative_to(ATTACHMENTS)
-    )
+    return _extract_attachment_ref(line) is not None
+
+
+def _split_upload_refs(text: str) -> tuple[str, list[dict[str, str]]]:
+    draft, separator, references = str(text or "").rpartition(UPLOAD_NOTE)
+    if not separator:
+        return text, []
+    lines = [line for line in references.split("\n") if line.strip()]
+    parsed = [_extract_attachment_ref(line) for line in lines]
+    if not parsed or any(item is None for item in parsed):
+        return text, []
+    files: list[dict[str, str]] = []
+    for name, raw_path in parsed:
+        if not name and not raw_path:
+            continue
+        suffix = Path(raw_path).suffix.lower()
+        files.append(
+            {
+                "name": name,
+                "path": raw_path,
+                "kind": "image" if suffix in IMAGE_TYPES else "file",
+            }
+        )
+    return draft.rstrip(), files
 
 
 def publish_fork(
@@ -753,17 +805,179 @@ def active_entries(path: Path) -> Iterator[dict]:
 
 
 # 直接从原生存档读取当前分支，不启动运行器。
+def _entry_timestamp_str(entry: dict, message: dict | None = None) -> str:
+    raw = entry.get("timestamp")
+    if raw:
+        return str(raw)
+    if isinstance(message, dict) and message.get("timestamp") is not None:
+        val = message.get("timestamp")
+        try:
+            num = float(val)
+            if num > 1e12:
+                num /= 1000.0
+            return datetime.fromtimestamp(num, tz=timezone.utc).isoformat()
+        except (TypeError, ValueError, OSError):
+            return str(val)
+    return ""
+
+
+def _parse_iso_or_epoch(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num / 1000.0 if num > 1e12 else num
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        return num / 1000.0 if num > 1e12 else num
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def read_thread_messages(thread: Thread) -> list[dict]:
     path = file_for(thread)
     if path is None:
         return []
-    items = []
+    items: list[dict[str, Any]] = []
+    tool_index: dict[str, dict[str, Any]] = {}
+    current_turn = "turn-0"
+    turn_seq = 0
     for entry in active_entries(path):
+        entry_id = str(entry.get("id") or "")
+        entry_type = str(entry.get("type") or "")
+        if entry_type == "compaction":
+            ts_str = _entry_timestamp_str(entry)
+            items.append(
+                {
+                    "type": "process_step",
+                    "process_kind": "notice",
+                    "content": "已压缩上下文",
+                    "turn_id": current_turn,
+                    "timestamp": ts_str,
+                    "entry_id": entry_id,
+                }
+            )
+            continue
         message = entry.get("message")
-        if isinstance(message, dict):
-            items.extend(
-                {**item, "entry_id": entry.get("id")}
-                for item in message_items(message)
+        if not isinstance(message, dict):
+            continue
+        ts_str = _entry_timestamp_str(entry, message)
+        role = str(message.get("role") or "")
+        if role == "user":
+            turn_seq += 1
+            current_turn = entry_id or f"turn-{turn_seq}"
+            for item in message_items(message):
+                items.append(
+                    {
+                        **item,
+                        "entry_id": entry_id,
+                        "turn_id": current_turn,
+                        "timestamp": ts_str,
+                    }
+                )
+            continue
+        if role == "toolResult":
+            res_text, _, _ = message_blocks(message)
+            call_id = str(message.get("toolCallId") or "")
+            is_err = bool(message.get("isError"))
+            target = tool_index.get(call_id) if call_id else None
+            if target is not None:
+                detail = target["detail"]
+                detail["result"] = res_text[:12000]
+                detail["status"] = "error" if is_err else "done"
+                start_sec = _parse_iso_or_epoch(target.get("timestamp"))
+                end_sec = _parse_iso_or_epoch(ts_str)
+                if start_sec is not None and end_sec is not None and end_sec >= start_sec:
+                    detail["elapsed"] = round(end_sec - start_sec, 2)
+                if ts_str:
+                    detail["ended_timestamp"] = ts_str
+            else:
+                tool_name = str(message.get("toolName") or "工具")
+                items.append(
+                    {
+                        "type": "process_step",
+                        "process_kind": "tool",
+                        "name": tool_name,
+                        "content": f"{tool_name} {'执行失败' if is_err else '执行完成'}",
+                        "turn_id": current_turn,
+                        "timestamp": ts_str,
+                        "entry_id": entry_id,
+                        "detail": {
+                            "id": call_id,
+                            "result": res_text[:12000],
+                            "status": "error" if is_err else "done",
+                        },
+                    }
+                )
+            continue
+        if role != "assistant":
+            continue
+        text, thinking, tools = message_blocks(message)
+        err = str(message.get("errorMessage") or "").strip()
+        if thinking.strip():
+            items.append(
+                {
+                    "type": "process_step",
+                    "process_kind": "thinking",
+                    "content": thinking.strip(),
+                    "turn_id": current_turn,
+                    "timestamp": ts_str,
+                    "entry_id": entry_id,
+                }
+            )
+        if tools:
+            if text.strip():
+                items.append(
+                    {
+                        "type": "process_step",
+                        "process_kind": "narrative",
+                        "content": text.strip(),
+                        "turn_id": current_turn,
+                        "timestamp": ts_str,
+                        "entry_id": entry_id,
+                    }
+                )
+            for idx, tool in enumerate(tools):
+                if not isinstance(tool, dict):
+                    continue
+                tool_id = str(tool.get("id") or f"{entry_id}-tool-{idx}")
+                tool_name = str(tool.get("name") or "工具")
+                tool_item: dict[str, Any] = {
+                    "type": "process_step",
+                    "process_kind": "tool",
+                    "name": tool_name,
+                    "content": f"{tool_name} 开始执行",
+                    "turn_id": current_turn,
+                    "timestamp": ts_str,
+                    "entry_id": entry_id,
+                    "detail": {
+                        "id": tool_id,
+                        "args": tool.get("arguments"),
+                        "result": "",
+                        "status": "done",
+                    },
+                }
+                if tool_id:
+                    tool_index[tool_id] = tool_item
+                items.append(tool_item)
+        elif text.strip() or err:
+            items.append(
+                {
+                    "role": "assistant",
+                    "text": text if text.strip() else err,
+                    "status": "error" if err and not text.strip() else "done",
+                    "phase": "final_answer",
+                    "turn_id": current_turn,
+                    "timestamp": ts_str,
+                    "entry_id": entry_id,
+                }
             )
     return items
 

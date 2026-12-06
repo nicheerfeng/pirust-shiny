@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,13 @@ from typing import Any
 from htmltools import HTMLDependency
 from shiny import ui
 
-from .config import MAX_PROVIDER_MODELS, THINKING_LEVELS, project_groups
+from .config import (
+    MAX_PROVIDER_MODELS,
+    THINKING_LEVELS,
+    project_groups,
+    split_projects_by_service_root,
+)
+from .data import IMAGE_TYPES
 from .icons import pr_icon
 from .kernel import ASSET_DIR, MODEL_PROTOCOLS
 from .transcript import ChatRuntime, ThreadMeta
@@ -25,14 +32,14 @@ from .transcript import ChatRuntime, ThreadMeta
 TITLE = "选择项目目录"
 
 
-# ── 资源依赖与控件 ────────────────────────────────────────────────────────────
+# ── 控件 ──────────────────────────────────────────────────────────────────────
 
 
 # 挂载工作台的离线本地资源，零外部 CDN 依赖。
 def _panel_dependency() -> HTMLDependency:
     return HTMLDependency(
         name="pirust-workbench",
-        version="2.0.0",
+        version="3.0.0",
         source={"subdir": str(ASSET_DIR)},
         stylesheet=[
             {"href": "tokens.css"},
@@ -168,7 +175,7 @@ def thread_row(
         ui.div(
             ui.div(
                 ui.tags.img(
-                    src="ai-static/pi-rust-logo.svg",
+                    src="www/images/pi-rust-logo.svg",
                     alt="",
                     aria_hidden="true",
                     class_="thread-provider-icon",
@@ -223,32 +230,21 @@ def thread_rows(
     return rows
 
 
-# 侧栏首行保留一个主操作，搜索按需展开，不再占据一整行。
+# 侧栏首行改为纯搜索框：新建会话统一收口到各项目文件夹行内触发。
 def sidebar_toolbar() -> Any:
     return ui.div(
-        ui.span(localized("会话", "Sessions", "對話"), class_="side-toolbar-title"),
-        ui.tags.button(
-            pr_icon("plus-lg"),
-            localized("新会话", "New session", "新對話"),
-            id="pr_new_thread",
-            type="button",
-            class_="side-tool side-tool-primary",
-            onclick="Shiny.setInputValue('pr_new_thread', Math.random(), {priority: 'event'})",
+        ui.div(
+            pr_icon("search", extra_class="side-search-icon"),
+            ui.input_text(
+                "pr_thread_search",
+                None,
+                placeholder="搜索未归档会话的标题或正文…",
+            ),
+            class_="side-search-box",
         ),
-        ui.tags.button(
-            pr_icon("search"),
-            id="pr_toggle_search",
-            type="button",
-            class_="side-tool side-tool-icon",
-            title="搜索会话",
-            aria_label="搜索会话",
-            aria_expanded="false",
-            aria_controls="pr_search_panel",
-            onclick="Shiny.setInputValue('pr_toggle_search', Math.random(), {priority: 'event'})",
-        ),
-        class_="side-toolbar",
-        role="group",
-        aria_label="会话操作",
+        class_="side-toolbar side-toolbar-search",
+        role="search",
+        aria_label="搜索会话",
     )
 
 
@@ -377,10 +373,15 @@ def project_section(
     )
 
 
-def empty_projects() -> Any:
+def empty_projects(*, has_hidden: bool = False) -> Any:
+    desc = (
+        "当前服务根目录内暂无已挂载项目；可在当前根目录内添加项目，或在「设置 → 通用」更换服务根目录"
+        if has_hidden
+        else "添加一个目录作为项目，会话按项目归类"
+    )
     return ui.div(
-        ui.div("还没有项目", class_="side-empty-title"),
-        ui.div("添加一个目录作为项目，会话按项目归类", class_="side-empty-desc"),
+        ui.div("当前根目录还没有项目" if has_hidden else "还没有项目", class_="side-empty-title"),
+        ui.div(desc, class_="side-empty-desc"),
         ui.tags.button(
             pr_icon("folder-plus"),
             ui.span("添加项目"),
@@ -434,8 +435,11 @@ def build_sidebar(
             not keyword or keyword in item.title.lower() or keyword in item.sid.lower()
         ) and bool(item.cwd)
 
+    visible_projects, hidden_projects = split_projects_by_service_root(projects)
+
     mounted = {
-        str(Path(entry["path"]).resolve()).casefold(): entry for entry in projects
+        str(Path(entry["path"]).resolve()).casefold(): entry
+        for entry in visible_projects
     }
     visible = [
         item
@@ -471,8 +475,22 @@ def build_sidebar(
             )
         else:
             sections.extend(rows)
-    if not projects:
-        sections.append(empty_projects())
+    if not visible_projects:
+        sections.append(empty_projects(has_hidden=bool(hidden_projects)))
+    if hidden_projects:
+        hidden_title = "\n".join(
+            f"{item.get('name', '')}: {item.get('path', '')}" for item in hidden_projects
+        )
+        sections.append(
+            ui.div(
+                ui.span(
+                    f"另有 {len(hidden_projects)} 个项目不在当前服务根目录内，已自动隐藏",
+                    class_="side-hidden-root-text",
+                ),
+                class_="side-hidden-root-note",
+                title=hidden_title,
+            )
+        )
     visible_hits = [
         hit
         for hit in hits or []
@@ -562,9 +580,12 @@ def build_picker_panel(
     directories: list[dict],
     drives: list[dict],
     error: str = "",
+    mode: str = "project",
+    service_root_path: str = "",
 ) -> Any:
-    """进程内目录浏览器：列子目录、上下走、新建文件夹、选中即添加项目。"""
+    """进程内目录浏览器：支持选择服务根目录（全盘）或添加项目（限定服务根目录内）。"""
     active = " active" if open else ""
+    is_service_root = mode == "service_root"
     up_button = (
         ui.tags.button(
             pr_icon("arrow-up"),
@@ -573,7 +594,7 @@ def build_picker_panel(
             title="上一级",
             onclick="Shiny.setInputValue('pr_picker_up', Math.random(), {priority: 'event'})",
         )
-        if parent or (os.name == "nt" and path and len(drives) > 1)
+        if parent or (os.name == "nt" and path and is_service_root)
         else None
     )
     drive_rows = (
@@ -587,15 +608,24 @@ def build_picker_panel(
         if drives
         else None
     )
+    title_node = (
+        localized("选择服务根目录", "Select service root", "選擇服務根目錄")
+        if is_service_root
+        else localized("选择项目目录", "Select project folder", "選擇專案資料夾")
+    )
+    scope_note = (
+        ui.div(
+            f"限定在服务根目录内：{service_root_path}",
+            class_="picker-scope-note",
+            title=service_root_path,
+        )
+        if not is_service_root and service_root_path
+        else None
+    )
     return ui.div(
         ui.div(
             ui.div(
-                ui.div(
-                    localized(
-                        "选择项目目录", "Select project folder", "選擇專案資料夾"
-                    ),
-                    class_="picker-title",
-                ),
+                ui.div(title_node, class_="picker-title"),
                 ui.tags.button(
                     pr_icon("x-lg"),
                     type="button",
@@ -605,6 +635,7 @@ def build_picker_panel(
                 ),
                 class_="picker-head",
             ),
+            scope_note,
             ui.div(
                 up_button,
                 ui.input_text(
@@ -665,29 +696,82 @@ def build_picker_panel(
     )
 
 
-# 仅提供未归档会话的搜索框，不再选择搜索范围。
-def build_search_panel(*, open: bool) -> Any:
-    active = " active" if open else ""
-    return ui.div(
-        ui.input_text("pr_thread_search", "搜索未归档会话", placeholder="搜索未归档会话的标题或正文"),
-        class_=f"search-panel{active}",
-    )
-
-
 def build_chat_title(title: str) -> Any:
     return ui.div(title or "选择会话", class_="chat-card-title")
 
 
+def _upload_preview_data_url(upload: dict[str, Any], name: str) -> str:
+    suffix = Path(name).suffix.lower()
+    mime = IMAGE_TYPES.get(suffix)
+    if not mime:
+        raw_mime = str(upload.get("type") or "").split(";")[0].strip().lower()
+        if raw_mime in IMAGE_TYPES.values():
+            mime = raw_mime
+    if not mime:
+        return ""
+    datapath = str(upload.get("datapath") or "").strip()
+    if not datapath:
+        return ""
+    path = Path(datapath)
+    try:
+        if not path.is_file() or path.stat().st_size > 6 * 1024 * 1024:
+            return ""
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+    except OSError:
+        return ""
+
+
 def build_attachment_preview(uploads: list[dict]) -> Any:
     if not uploads:
-        return None
-    return ui.div(
-        *[
-            ui.span(item.get("name", "文件"), class_="attachment-chip")
-            for item in uploads
-        ],
-        class_="attachment-preview-row",
-    )
+        return ui.TagList()
+    image_nodes: list[Any] = []
+    file_chips: list[Any] = []
+    for idx, item in enumerate(uploads):
+        name = str(item.get("name") or "文件")
+        preview_src = _upload_preview_data_url(item, name)
+        if preview_src:
+            image_nodes.append(
+                ui.div(
+                    ui.tags.button(
+                        ui.tags.img(src=preview_src, alt=name),
+                        type="button",
+                        class_="nb-composer-thumb-btn",
+                        title=f"点击查看大图 · {name}",
+                        data_lightbox_src=preview_src,
+                    ),
+                    ui.tags.button(
+                        pr_icon("x-lg"),
+                        type="button",
+                        class_="nb-composer-img-remove",
+                        title="移除图片",
+                        aria_label=f"移除 {name}",
+                        data_pr_att_remove=str(idx),
+                    ),
+                    class_="nb-composer-img-item",
+                )
+            )
+            continue
+        file_chips.append(
+            ui.span(
+                ui.span(name, class_="attachment-chip-name", title=name),
+                ui.tags.button(
+                    pr_icon("x-lg"),
+                    type="button",
+                    class_="attachment-chip-remove",
+                    title="移除附件",
+                    aria_label=f"移除 {name}",
+                    data_pr_att_remove=str(idx),
+                ),
+                class_="attachment-chip",
+            )
+        )
+    parts: list[Any] = []
+    if image_nodes:
+        parts.append(ui.div(*image_nodes, class_="nb-composer-images"))
+    if file_chips:
+        parts.append(ui.div(*file_chips, class_="attachment-preview-row"))
+    return ui.TagList(*parts)
 
 
 # ── 设置面板 ──────────────────────────────────────────────────────────────────
@@ -929,7 +1013,7 @@ def provider_cards(providers: dict, expanded: str = "") -> Any:
     )
 
 
-# 通用页合并运行器与外观，保存提示单独更新以保留输入。
+# 通用页合并工作空间根目录、运行器与外观，保存提示单独更新以保留输入。
 def build_settings(
     *,
     open: bool,
@@ -943,6 +1027,7 @@ def build_settings(
     section: str = "general",
     appearance: dict[str, str] | None = None,
     system_prompt: str = "",
+    service_root_value: str = "",
 ) -> Any:
     appearance = appearance or {}
     active = " active" if open else ""
@@ -951,6 +1036,38 @@ def build_settings(
     for item in runners:
         suffix = "" if item["matches_host"] else " · 非本机平台"
         runner_options[item["id"]] = f"{item['label']}{suffix}"
+
+    workspace_body = ui.div(
+        ui.tags.h3(localized("工作空间", "Workspace", "工作空間"), class_="settings-block-title mb-0"),
+        ui.div(
+            settings_row(
+                localized("服务根目录", "Service root", "服務根目錄"),
+                ui.div(
+                    ui.input_text(
+                        "pr_service_root_input",
+                        None,
+                        value=service_root_value,
+                        placeholder="输入本地目录路径或点击浏览选择",
+                    ),
+                    ui.tags.button(
+                        pr_icon("folder2-open"),
+                        localized("浏览…", "Browse…", "瀏覽…"),
+                        type="button",
+                        class_="wbtn wbtn-ghost settings-root-browse",
+                        onclick="Shiny.setInputValue('pr_service_root_open', Math.random(), {priority: 'event'})",
+                    ),
+                    class_="settings-root-control",
+                ),
+                description=localized(
+                    "侧栏「文件树」以此目录为根；「添加项目」仅限选择此目录及其子目录，不在该根目录内的已挂载项目将自动隐藏。",
+                    "Root folder for the sidebar file tree. New projects are constrained inside this directory.",
+                    "側欄「檔案樹」以此目錄為根；「新增專案」僅限此目錄及其子目錄，範圍外專案將自動隱藏。",
+                ),
+            ),
+            class_="settings-card",
+        ),
+        class_="settings-block",
+    )
 
     runner_state = (
         ui.span("不可用", class_="settings-pill is-bad")
@@ -1056,6 +1173,7 @@ def build_settings(
         class_="settings-block",
     )
     general_body = ui.div(
+        workspace_body,
         runner_body,
         appearance_body,
         ui.div(
@@ -1156,8 +1274,11 @@ def build_app_ui(
                 pr_icon("paperclip"),
                 type="button",
                 class_="agent-attach-btn",
-                title="添加附件",
-                onclick="var f=document.querySelector('#pr_chat_attachments input[type=file]'); if(f) f.click();",
+                title="添加附件（支持粘贴截图 / 拖拽文件）",
+                onclick=(
+                    "var f=document.querySelector('#pr_chat_attachments[type=file], "
+                    "#pr_chat_attachments input[type=file]'); if(f) f.click();"
+                ),
             ),
             class_="agent-attachment-pick",
         ),
@@ -1228,34 +1349,159 @@ def build_app_ui(
         id="pr-model-catalog-data",
     )
 
+    side_mode_bar = ui.div(
+        ui.tags.button(
+            pr_icon("chat-dots"),
+            localized("对话", "Chat", "對話"),
+            id="pr_side_tab_chat",
+            type="button",
+            class_="pr-side-mode-btn is-active",
+            data_pr_side_mode="chat",
+            aria_pressed="true",
+        ),
+        ui.tags.button(
+            pr_icon("folder2-open"),
+            localized("文件树", "Files", "檔案樹"),
+            id="pr_side_tab_files",
+            type="button",
+            class_="pr-side-mode-btn",
+            data_pr_side_mode="files",
+            aria_pressed="false",
+        ),
+        class_="pr-side-mode-bar",
+        role="tablist",
+        aria_label="侧栏视图切换",
+    )
+
+    chat_side_pane = ui.div(
+        sidebar_toolbar(),
+        sidebar_head(),
+        ui.output_ui("pr_sidebar_threads"),
+        class_="pr-side-pane pr-side-pane-chat",
+        data_pr_side_pane="chat",
+    )
+
+    file_tree_side_pane = ui.div(
+        ui.div(
+            ui.output_ui("pr_ft_root_bar"),
+            ui.div(
+                ui.input_text("pr_ft_kw", None, placeholder="过滤文件或文件夹…"),
+                class_="pr-ft-search",
+            ),
+            class_="pr-ft-toolbar",
+        ),
+        ui.div(
+            ui.output_ui("pr_ft_tree"),
+            class_="pr-ft-scroll vtree",
+        ),
+        class_="pr-side-pane pr-side-pane-files",
+        data_pr_side_pane="files",
+        hidden=True,
+    )
+
+    ft_context_menu = ui.div(
+        ui.tags.button(
+            pr_icon("copy"),
+            ui.span("复制路径", class_="pr-ft-ctx-label"),
+            ui.span("绝对路径", class_="pr-ft-ctx-hint"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_ft_ctx_op="copy_abs",
+        ),
+        id="pr-ft-context-menu",
+        class_="pr-ft-context-menu",
+        role="menu",
+        hidden=True,
+    )
+
+    img_context_menu = ui.div(
+        ui.tags.button(
+            pr_icon("copy"),
+            ui.span("复制图片", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_img_ctx_op="copy",
+        ),
+        ui.tags.button(
+            pr_icon("eye"),
+            ui.span("查看预览", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_img_ctx_op="preview",
+        ),
+        id="pr-img-context-menu",
+        class_="pr-ft-context-menu pr-img-context-menu",
+        role="menu",
+        hidden=True,
+    )
+
+    lightbox = ui.div(
+        ui.div(
+            ui.div(
+                ui.span("图片预览", class_="pr-lightbox-title"),
+                ui.tags.button(
+                    pr_icon("copy"),
+                    ui.span("复制图片"),
+                    type="button",
+                    class_="pr-lightbox-action",
+                    data_pr_lightbox_copy="1",
+                    title="复制图片到剪贴板",
+                ),
+                ui.tags.button(
+                    pr_icon("x-lg"),
+                    type="button",
+                    class_="pr-lightbox-close",
+                    title="关闭预览",
+                    aria_label="关闭预览",
+                ),
+                class_="pr-lightbox-head",
+            ),
+            ui.div(
+                ui.tags.img(class_="pr-lightbox-img", alt="图片预览", src=""),
+                class_="pr-lightbox-body",
+            ),
+            class_="pr-lightbox-dialog",
+        ),
+        id="pr-lightbox",
+        class_="pr-lightbox",
+        hidden=True,
+        role="dialog",
+        **{"aria-modal": "true", "aria-label": "图片预览"},
+    )
+
     shell = ui.div(
         ui.tags.aside(
-            sidebar_toolbar(),
-            ui.output_ui("pr_search_panel"),
-            sidebar_head(),
-            ui.output_ui("pr_sidebar_threads"),
-            ui.output_ui("pr_sidebar_status"),
+            side_mode_bar,
+            chat_side_pane,
+            file_tree_side_pane,
             ui.div(
                 ui.tags.button(
                     pr_icon("gear"),
                     localized("设置", "Settings", "設定"),
                     id="pr_toggle_settings",
                     type="button",
-                    class_="side-tool",
+                    class_="side-tool pr-footer-settings-btn",
                     onclick="Shiny.setInputValue('pr_toggle_settings', Math.random(), {priority: 'event'})",
-                ),
-                ui.tags.button(
-                    pr_icon("folder2-open"),
-                    localized("项目文件", "Project files", "專案檔案"),
-                    type="button",
-                    class_="side-tool",
-                    onclick="Shiny.setInputValue('pr_workspace_open', Math.random(), {priority: 'event'})",
                 ),
                 class_="pr-sidebar-footer",
             ),
             class_="pr-sidebar",
         ),
         ui.tags.main(
+            ui.tags.section(
+                ui.output_ui("pr_workspace_files"),
+                id="pr_file_reader_pane",
+                class_="pr-file-reader",
+                hidden=True,
+            ),
+            ui.div(
+                id="pr_split_handle",
+                class_="pr-split-handle",
+                role="separator",
+                aria_orientation="vertical",
+                title="拖动调节阅读器与对话宽度",
+                hidden=True,
+            ),
             ui.div(
                 ui.card(
                     ui.card_header(
@@ -1278,22 +1524,26 @@ def build_app_ui(
                                 id="pr_chat_renderer_host", class_="nb-chat-host"
                             ),
                             ui.tags.div(
-                                "选择一个会话，或点击「新会话」",
+                                "选择一个会话，或在左侧项目目录内点击 + 新建会话",
                                 id="pr_chat_renderer_placeholder",
                                 class_="nb-chat-placeholder",
                             ),
                             class_="nb-chat-stage",
                         ),
                         ui.div(
-                            ui.input_submit_textarea(
-                                "pr_chat_draft",
-                                None,
-                                placeholder="输入任务；输入 / 查看命令与技能…",
-                                rows=3,
-                                width="100%",
-                                submit_key="enter",
-                                button=send_button,
-                                toolbar=compose_toolbar,
+                            ui.div(
+                                ui.output_ui("pr_attachment_preview"),
+                                ui.input_submit_textarea(
+                                    "pr_chat_draft",
+                                    None,
+                                    placeholder="输入任务；输入 / 查看命令与技能…",
+                                    rows=3,
+                                    width="100%",
+                                    submit_key="enter",
+                                    button=send_button,
+                                    toolbar=compose_toolbar,
+                                ),
+                                class_="chat-compose-card",
                             ),
                             ui.div(
                                 id="pr-workbench-completions",
@@ -1301,19 +1551,22 @@ def build_app_ui(
                                 class_="workbench-completions",
                             ),
                             ui.div(id="pr-workbench-queue", role="status"),
-                            ui.output_ui("pr_attachment_preview"),
                             class_="chat-compose-shell",
                         ),
                     ),
                     class_="chat-card",
                 ),
+                lightbox,
                 class_="chat-workspace",
             ),
             class_="pr-main",
         ),
         ui.output_ui("pr_settings_panel"),
         ui.output_ui("pr_project_picker"),
+        ft_context_menu,
+        img_context_menu,
         class_="pr-shell",
+        data_side_mode="chat",
     )
 
     return ui.page_fillable(

@@ -19,6 +19,7 @@ from .config import (
     delete_provider,
     describe_platform,
     discover_runners,
+    is_in_service_root,
     project_paths,
     providers,
     remove_project,
@@ -26,14 +27,17 @@ from .config import (
     resolve_binary,
     runner_choice,
     save_general_settings,
+    save_service_root,
     save_system_prompt,
+    service_root,
+    split_projects_by_service_root,
     system_prompt,
 )
 from .config import (
     save_provider as write_provider,
 )
 from .kernel import (
-    allowed_picker_roots,
+    active_service_root,
     browse_start,
     create_directory,
     list_directories,
@@ -70,11 +74,22 @@ def register_settings(wb: Workbench) -> None:
     def switch_settings_section() -> None:
         wb.settings_status.set("")
 
-    # 同一页的运行器和外观以一次提交保存，并即时更新外观。
+    def _sync_after_service_root_change(new_root: str) -> None:
+        current_cwd = str(wb.read(wb.project_cwd) or "")
+        if not current_cwd or not is_in_service_root(current_cwd, Path(new_root)):
+            visible_projects, _ = split_projects_by_service_root()
+            wb.project_cwd.set(visible_projects[0]["path"] if visible_projects else new_root)
+        wb.refresh_threads()
+        wb.touch_sidebar()
+        wb.touch_file_tree()
+
+    # 同一页的运行器、服务根目录和外观以一次提交保存，并即时更新外观与工作区边界。
     @reactive.effect
     @reactive.event(input.pr_save_general)
     async def update_general_settings() -> None:
         runner = wb.read_input("pr_settings_runner")
+        prev_root = service_root()
+        root_input = wb.read_input("pr_service_root_input", prev_root)
         changed_runner = runner != runner_choice()
         try:
             save_general_settings(
@@ -82,18 +97,23 @@ def register_settings(wb: Workbench) -> None:
                 wb.read_input("pr_workspace_density", "normal"),
                 wb.read_input("pr_workspace_font", "normal"),
                 wb.read_input("pr_workspace_language", "zh-Hans"),
+                service_root_path=root_input,
             )
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"保存失败：{exc}")
             return
+        new_root = service_root()
+        changed_root = new_root != prev_root
         wb.settings_revision.set(wb.settings_revision.get() + 1)
         wb.settings_status.set("通用设置已保存")
         await session.send_custom_message("pr_workspace_appearance", appearance())
-        if changed_runner:
+        if changed_root:
+            _sync_after_service_root_change(new_root)
+        elif changed_runner:
             try:
                 wb.refresh_threads()
             except (ValueError, OSError) as exc:
-                wb.list_status.set(f"刷新会话失败：{exc}")
+                wb.notify(f"刷新会话失败：{exc}")
             wb.touch_sidebar()
 
     # ── 服务商（公共配置 JSON + 模型卡片列表统一落盘） ────────────────────────
@@ -174,16 +194,47 @@ def register_settings(wb: Workbench) -> None:
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"添加失败：{exc}")
 
-    def load_picker(path: str) -> None:
+    def load_picker(path: str, *, unrestricted: bool | None = None) -> None:
         """列目录；失败时保留上一个位置并把原因写在面板里。"""
+        allow_any = (
+            wb.read(wb.picker_mode) == "service_root"
+            if unrestricted is None
+            else unrestricted
+        )
         try:
-            resolved = browse_start(path)
-            entries = list_directories(resolved)
+            resolved = browse_start(path, unrestricted=allow_any)
+            entries = list_directories(resolved, unrestricted=allow_any)
         except (OSError, ValueError) as exc:
             wb.picker_error.set(f"无法打开：{exc}")
             return
         wb.picker_path.set(resolved)
-        wb.picker_parent.set(parent_of(resolved) or "")
+        wb.picker_parent.set(parent_of(resolved, unrestricted=allow_any) or "")
+        wb.picker_dirs.set(entries)
+        wb.picker_drives.set([])
+        wb.picker_error.set("")
+
+    @reactive.effect
+    @reactive.event(input.pr_service_root_open)
+    def service_root_open() -> None:
+        """打开目录选择器以设置服务根目录：允许浏览本机任意盘符。"""
+        wb.picker_mode.set("service_root")
+        wb.picker_open.set(True)
+        start = wb.read_input("pr_service_root_input", service_root())
+        try:
+            resolved = browse_start(start, unrestricted=True)
+            entries = list_directories(resolved, unrestricted=True)
+        except (OSError, ValueError):
+            if os.name == "nt":
+                wb.picker_path.set("")
+                wb.picker_parent.set("")
+                wb.picker_dirs.set([])
+                wb.picker_drives.set(windows_drives(unrestricted=True))
+                wb.picker_error.set("")
+                return
+            load_picker("", unrestricted=True)
+            return
+        wb.picker_path.set(resolved)
+        wb.picker_parent.set(parent_of(resolved, unrestricted=True) or "")
         wb.picker_dirs.set(entries)
         wb.picker_drives.set([])
         wb.picker_error.set("")
@@ -191,27 +242,13 @@ def register_settings(wb: Workbench) -> None:
     @reactive.effect
     @reactive.event(input.pr_project_add_open)
     def project_add_open() -> None:
-        """打开进程内目录选择器；受 allowed_roots 约束时不越权列全盘。"""
+        """打开进程内目录选择器；范围严格限制在当前服务根目录内。"""
+        wb.picker_mode.set("project")
         wb.picker_open.set(True)
-        roots = allowed_picker_roots()
-        if roots:
-            if len(roots) == 1:
-                load_picker(roots[0]["path"])
-                return
-            wb.picker_path.set("")
-            wb.picker_parent.set("")
-            wb.picker_dirs.set([])
-            wb.picker_drives.set(roots)
-            wb.picker_error.set("")
-            return
-        if os.name == "nt":
-            wb.picker_path.set("")
-            wb.picker_parent.set("")
-            wb.picker_dirs.set([])
-            wb.picker_drives.set(windows_drives())
-            wb.picker_error.set("")
-            return
-        load_picker(str(wb.read(wb.project_cwd) or ""))
+        root = str(active_service_root())
+        current_cwd = str(wb.read(wb.project_cwd) or "")
+        start = current_cwd if current_cwd and is_in_service_root(current_cwd, Path(root)) else root
+        load_picker(start, unrestricted=False)
 
     @reactive.effect
     @reactive.event(input.pr_picker_close)
@@ -229,24 +266,16 @@ def register_settings(wb: Workbench) -> None:
     @reactive.effect
     @reactive.event(input.pr_picker_up)
     def picker_up() -> None:
+        allow_any = wb.read(wb.picker_mode) == "service_root"
         parent = wb.read(wb.picker_parent)
         if parent:
-            load_picker(parent)
+            load_picker(parent, unrestricted=allow_any)
             return
-        roots = allowed_picker_roots()
-        if roots:
-            if len(roots) > 1:
-                wb.picker_path.set("")
-                wb.picker_parent.set("")
-                wb.picker_dirs.set([])
-                wb.picker_drives.set(roots)
-                wb.picker_error.set("")
-            return
-        if os.name == "nt":
+        if allow_any and os.name == "nt":
             wb.picker_path.set("")
             wb.picker_parent.set("")
             wb.picker_dirs.set([])
-            wb.picker_drives.set(windows_drives())
+            wb.picker_drives.set(windows_drives(unrestricted=True))
             wb.picker_error.set("")
 
     @reactive.effect
@@ -259,25 +288,40 @@ def register_settings(wb: Workbench) -> None:
     @reactive.effect
     @reactive.event(input.pr_picker_mkdir)
     def picker_mkdir() -> None:
+        allow_any = wb.read(wb.picker_mode) == "service_root"
         current = wb.read(wb.picker_path)
         name = str(input.pr_picker_new_name() or "").strip()
         if not current:
             wb.picker_error.set("先进入一个目录再新建")
             return
         try:
-            created = create_directory(current, name)
+            created = create_directory(current, name, unrestricted=allow_any)
         except (OSError, ValueError) as exc:
             wb.picker_error.set(f"新建失败：{exc}")
             return
         ui.update_text("pr_picker_new_name", value="", session=session)
-        load_picker(created)
+        load_picker(created, unrestricted=allow_any)
 
     @reactive.effect
     @reactive.event(input.pr_picker_confirm)
     def picker_confirm() -> None:
+        mode = wb.read(wb.picker_mode)
         current = str(input.pr_picker_path() or wb.read(wb.picker_path)).strip()
         if not current:
             wb.picker_error.set("请选择一个目录")
+            return
+        if mode == "service_root":
+            try:
+                resolved = save_service_root(current)
+            except (ValueError, OSError) as exc:
+                wb.picker_error.set(f"设置失败：{exc}")
+                return
+            wb.picker_open.set(False)
+            wb.picker_error.set("")
+            ui.update_text("pr_service_root_input", value=str(resolved), session=session)
+            wb.settings_revision.set(wb.settings_revision.get() + 1)
+            wb.settings_status.set(f"服务根目录已设置为：{resolved}")
+            _sync_after_service_root_change(str(resolved))
             return
         try:
             entry = add_project(current, Path(current).name)
@@ -285,6 +329,7 @@ def register_settings(wb: Workbench) -> None:
             wb.picker_error.set(f"添加失败：{exc}")
             return
         wb.picker_open.set(False)
+        wb.picker_error.set("")
         wb.project_cwd.set(entry["path"])
         wb.refresh_threads()
         wb.touch_sidebar()
@@ -305,18 +350,18 @@ def register_settings(wb: Workbench) -> None:
                 and Path(meta.cwd).resolve() == target
                 for meta in wb.runtime.thread_meta.values()
             ):
-                wb.list_status.set("该项目有正在运行的会话，请先停止")
+                wb.notify("该项目有正在运行的会话，请先停止")
                 return
             cwd = wb.project_cwd.get()
             was_current = bool(cwd and Path(cwd).resolve() == target)
             remove_project(path)
         except (ValueError, OSError, RuntimeError) as exc:
-            wb.list_status.set(f"移除挂载失败：{exc}")
+            wb.notify(f"移除挂载失败：{exc}")
             return
         if was_current:
             remaining = project_paths()
             wb.project_cwd.set(remaining[0] if remaining else "")
-        wb.list_status.set("已移除项目挂载")
+        wb.notify("已移除项目挂载")
         wb.touch_sidebar()
 
     # ── 输出 ──────────────────────────────────────────────────────────────────
@@ -331,6 +376,8 @@ def register_settings(wb: Workbench) -> None:
             directories=wb.picker_dirs.get(),
             drives=wb.picker_drives.get(),
             error=wb.picker_error.get(),
+            mode=wb.picker_mode.get(),
+            service_root_path=service_root(),
         )
 
     # 保存正文即启用自动追加，清空则恢复运行器默认。
@@ -365,9 +412,9 @@ def register_settings(wb: Workbench) -> None:
             ):
                 raise ValueError("项目顺序无效，请重新排序")
             reorder_projects(paths)
-            wb.list_status.set("项目顺序已保存")
+            wb.notify("项目顺序已保存")
         except (ValueError, OSError) as error:
-            wb.list_status.set(f"排序未保存：{error}")
+            wb.notify(f"排序未保存：{error}")
         wb.touch_sidebar()
         session.on_flushed(finish_project_order)
 
@@ -394,4 +441,5 @@ def register_settings(wb: Workbench) -> None:
             section=wb.input_value("pr_settings_section", "general"),
             appearance=appearance(),
             system_prompt=system_prompt(),
+            service_root_value=service_root(),
         )

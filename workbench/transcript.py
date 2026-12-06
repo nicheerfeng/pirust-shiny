@@ -1,8 +1,8 @@
 """渲染层：聊天条目模型 + HTML 生成。
 
 条目是渲染层的唯一输入，kind 只有三种：chat / process / notice。
-HTML 是渲染层的唯一输出，前端 chat_renderer.js 只认六种动作：
-hydrate / append / token / finalize / remove / switch。
+HTML 是渲染层的唯一输出，前端 trade_assistant_renderer.js 支持七种动作：
+hydrate / append / token / process_patch / finalize / remove / switch。
 """
 
 import html
@@ -11,12 +11,18 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from difflib import unified_diff
 from pathlib import Path
 from typing import Any
 
 from .agent import RuntimePool
+from .api import attachment_url
 from .icons import icon_svg_html
+from .process_timeline import (
+    build_turn_timeline,
+    normalize_tool_category,
+    parse_args_dict,
+    split_inline_thinking,
+)
 
 _HTML_DOC_RE = re.compile(
     r"(?is)<\s*(?:!doctype|html|head|body|style|script|iframe|svg|canvas|meta|link)\b"
@@ -94,14 +100,21 @@ _CODE_LANG_ALIASES = {
 _ANSI_RE = re.compile(chr(27) + r"\[[0-9;?]*[A-Za-z]")
 _WRITE_TOOLS = {
     "write",
+    "write_file",
+    "create_file",
+    "write_to_file",
+    "save_file",
     "edit",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
     "multiedit",
     "apply_patch",
     "patch",
-    "create_file",
     "str_replace",
+    "str_replace_editor",
 }
-_PATH_KEYS = ("path", "file_path", "filePath", "file", "target")
+_PATH_KEYS = ("path", "file_path", "filePath", "target_file", "TargetFile", "file", "target")
 _PROCESS_NOISE_LINES = {
     "item.command.outputDelta",
     "item.fileChange.outputDelta",
@@ -124,10 +137,18 @@ def now_epoch() -> float:
 
 
 def _parse_timestamp_seconds(value: object) -> float | None:
-    # 功能：把 Codex JSONL 时间戳转换为秒级时间。
+    # 功能：把 JSONL 时间戳或数字转换为秒级时间戳。
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num / 1000.0 if num > 1e12 else num
     text = str(value or "").strip()
     if not text:
         return None
+    try:
+        num = float(text)
+        return num / 1000.0 if num > 1e12 else num
+    except ValueError:
+        pass
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
@@ -142,6 +163,7 @@ def text_entry(
     timestamp: str = "",
     turn_id: object | None = None,
     phase: str = "",
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "kind": "chat",
@@ -150,10 +172,15 @@ def text_entry(
     }
     if timestamp:
         entry["timestamp"] = str(timestamp)
+        parsed = _parse_timestamp_seconds(timestamp)
+        if parsed is not None:
+            entry["ts_epoch"] = parsed
     if turn_id not in (None, ""):
         entry["turn_id"] = str(turn_id)
     if phase:
         entry["phase"] = str(phase)
+    if attachments:
+        entry["attachments"] = [dict(a) for a in attachments if isinstance(a, dict)]
     return entry
 
 
@@ -178,12 +205,12 @@ def process_step(
 def find_process_entry(
     entries: list[dict[str, Any]], turn_id: object
 ) -> dict[str, Any] | None:
-    # 功能：查找当前连续过程段，遇到聊天消息即停止，避免跨 message 合并工具事件。
+    # 功能：查找当前 turn 的过程记录，跳过非交付类消息以支持同回合多步骤连续累计。
     key = str(turn_id)
     for entry in reversed(entries):
         if entry.get("kind") == "process" and str(entry.get("turn_id") or "") == key:
             return entry
-        if str(entry.get("kind") or "chat") != "process":
+        if str(entry.get("turn_id") or "") not in ("", key):
             return None
     return None
 
@@ -191,14 +218,16 @@ def find_process_entry(
 def append_process_step(
     entries: list[dict[str, Any]],
     turn_id: object,
-    step: dict[str, str],
+    step: dict[str, Any],
     *,
     open: bool = False,
     settled: bool = True,
     timestamp: float | None = None,
     track_time: bool = True,
 ) -> dict[str, Any] | None:
-    if not str(step.get("content") or "").strip():
+    if not step or not (
+        str(step.get("content") or "").strip() or step.get("kind") == "tool"
+    ):
         return None
     current_time = timestamp if timestamp is not None else now_epoch()
     entry = find_process_entry(entries, turn_id)
@@ -228,7 +257,10 @@ def normalize_messages(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         role = str(item.get("role") or "")
         text = str(item.get("text") or item.get("content") or "")
-        if role in {"user", "assistant"} and text.strip():
+        attachments = (
+            item.get("attachments") if isinstance(item.get("attachments"), list) else None
+        )
+        if role in {"user", "assistant"} and (text.strip() or attachments):
             entries.append(
                 text_entry(
                     role,
@@ -236,6 +268,7 @@ def normalize_messages(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     str(item.get("timestamp") or ""),
                     item.get("turn_id"),
                     str(item.get("phase") or ""),
+                    attachments=attachments,
                 )
             )
             if item.get("entry_id"):
@@ -243,19 +276,24 @@ def normalize_messages(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         if str(item.get("type") or "") == "process_step":
             step_ts = _parse_timestamp_seconds(item.get("timestamp"))
+            detail = item.get("detail")
             step = process_step(
                 str(item.get("process_kind") or "progress"),
                 str(item.get("content") or text or ""),
                 str(item.get("name") or ""),
+                detail if isinstance(detail, dict) else None,
             )
+            end_ts = None
+            if isinstance(detail, dict):
+                end_ts = _parse_timestamp_seconds(detail.get("ended_timestamp"))
             append_process_step(
                 entries,
                 item.get("turn_id") or item.get("id") or f"process-{len(entries)}",
                 step,
                 open=False,
                 settled=True,
-                timestamp=step_ts,
-                track_time=step_ts is not None,
+                timestamp=end_ts if end_ts is not None else step_ts,
+                track_time=(end_ts if end_ts is not None else step_ts) is not None,
             )
     return entries
 
@@ -265,7 +303,7 @@ def _escape_text(text: object) -> str:
 
 
 def _render_markdown_code_blocks(text: str) -> str:
-    # 功能：渲染非 HTML fenced code，保留 HTML 预览链路独立处理。
+    # 功能：渲染纯文本 fenced code（用于用户消息与纯文本降级）。
     raw = str(text or "")
     parts: list[str] = []
     last = 0
@@ -347,16 +385,10 @@ def _build_html_preview(text: str) -> str:
 def _format_timestamp(timestamp: object) -> str:
     text = str(timestamp or "").strip()
     if len(text) >= 16:
+        if "T" in text[:12]:
+            return f"{text[:10]} {text[11:16]}"
         return f"{text[:10]} {text[11:16]}"
     return ""
-
-
-def _format_elapsed(seconds: float) -> str:
-    total = max(0, _whole(seconds))
-    minutes, rest = divmod(total, 60)
-    if minutes:
-        return f"{minutes}m {rest:02d}s"
-    return f"{rest}s"
 
 
 def _num(value: object, default: float = 0.0) -> float:
@@ -377,7 +409,7 @@ def plain_text(value: object, limit: int = 6000) -> str:
 
 
 def written_files(entries: list[dict[str, Any]]) -> list[str]:
-    """从本轮的 write/edit 工具调用里取写入路径（不扫正文）。"""
+    """从本轮的 write/edit 工具调用里取成功写入路径（不扫正文）。"""
     found: list[str] = []
     for entry in entries:
         if str(entry.get("kind") or "chat") != "process":
@@ -385,93 +417,26 @@ def written_files(entries: list[dict[str, Any]]) -> list[str]:
         for step in entry.get("steps") or []:
             if str(step.get("kind") or "") != "tool":
                 continue
-            if str(step.get("name") or "").lower() not in _WRITE_TOOLS:
+            name = str(step.get("name") or "").lower()
+            if name not in _WRITE_TOOLS and normalize_tool_category(name) not in {
+                "write",
+                "edit",
+            }:
                 continue
             detail = step.get("detail")
             if not isinstance(detail, dict) or detail.get("status") != "done":
                 continue
-            args = detail.get("args")
-            if not isinstance(args, dict):
+            args = parse_args_dict(detail.get("args"))
+            if not args:
                 continue
             for key in _PATH_KEYS:
                 value = args.get(key)
                 if isinstance(value, str) and value.strip():
-                    if value.strip() not in found:
-                        found.append(value.strip())
+                    clean = value.strip()
+                    if clean not in found:
+                        found.append(clean)
                     break
     return found
-
-
-def _render_tool_step(step: dict[str, Any]) -> str:
-    raw_detail = step.get("detail")
-    detail: dict[str, Any] = raw_detail if isinstance(raw_detail, dict) else {}
-    name = str(step.get("name") or "Tool")
-    status = str(detail.get("status") or "pending")
-    elapsed = detail.get("elapsed")
-    summary = plain_text(step.get("content") or "", 200).splitlines()
-    headline = summary[0] if summary else ""
-    args = detail.get("args")
-    args_text = ""
-    if isinstance(args, dict):
-        command = args.get("command") or args.get("cmd")
-        args_text = plain_text(
-            command
-            if isinstance(command, str)
-            else json.dumps(args, ensure_ascii=False, indent=2),
-            4000,
-        )
-    elif isinstance(args, str):
-        args_text = plain_text(args, 4000)
-    result = plain_text(detail.get("result") or "", 8000)
-    status_label = {"done": "完成", "error": "失败", "pending": "执行中"}.get(
-        status, status
-    )
-    meta = []
-    if elapsed is not None:
-        meta.append(f"{_num(elapsed):.1f}s")
-    meta_html = (
-        f'<span class="nb-tool-elapsed">{" · ".join(meta)}</span>' if meta else ""
-    )
-    blocks = []
-    if isinstance(args, dict):
-        before, after = args.get("oldText"), args.get("newText")
-        if isinstance(before, str) and isinstance(after, str):
-            difference = "\n".join(
-                unified_diff(
-                    before[:16000].splitlines(),
-                    after[:16000].splitlines(),
-                    fromfile="修改前",
-                    tofile="修改后",
-                    lineterm="",
-                )
-            )
-            if difference:
-                blocks.append(
-                    f'<pre class="nb-tool-output">{html.escape(difference)}</pre>'
-                )
-    if args_text:
-        blocks.append(f'<pre class="nb-tool-args">{html.escape(args_text)}</pre>')
-    if result:
-        blocks.append(f'<pre class="nb-tool-output">{html.escape(result)}</pre>')
-    body = (
-        (
-            '<details class="nb-tool-more"><summary>参数与输出</summary>'
-            f"{''.join(blocks)}</details>"
-        )
-        if blocks
-        else ""
-    )
-    return (
-        f'<div class="nb-tool nb-tool-{html.escape(status)}">'
-        '<div class="nb-tool-head">'
-        f'<span class="nb-tool-name">{html.escape(name)}</span>'
-        f'<span class="nb-tool-summary">{html.escape(headline)}</span>'
-        f'<span class="nb-tool-status is-{html.escape(status)}">{html.escape(status_label)}</span>'
-        f"{meta_html}"
-        "</div>"
-        f"{body}"
-        "</div>"
-    )
 
 
 def _render_written_files(files: list[str]) -> str:
@@ -488,7 +453,273 @@ def _render_written_files(files: list[str]) -> str:
     )
 
 
+def _render_target_html(desc: dict[str, Any]) -> str:
+    target = str(desc.get("target") or "").strip()
+    meta = str(desc.get("meta") or "").strip()
+    file_path = str(desc.get("file_path") or "").strip()
+    full_title = str(desc.get("full_title") or target).strip()
+
+    parts: list[str] = []
+    if target:
+        if file_path:
+            parts.append(
+                f'<button type="button" class="nb-step-file-link" '
+                f'data-workspace-file="{html.escape(file_path, quote=True)}" '
+                f'title="{html.escape(full_title, quote=True)}">'
+                f"{html.escape(target)}</button>"
+            )
+        else:
+            parts.append(
+                f'<span class="nb-step-target" title="{html.escape(full_title, quote=True)}">'
+                f"{html.escape(target)}</span>"
+            )
+    if meta:
+        meta_cls = "nb-step-meta"
+        if meta.startswith("(+"):
+            meta_cls += " is-diff-count"
+        parts.append(f'<span class="{meta_cls}">{html.escape(meta)}</span>')
+    return "".join(parts)
+
+
+def _render_tool_detail_block(desc: dict[str, Any]) -> str:
+    blocks: list[str] = []
+    diff_text = plain_text(desc.get("diff_text") or "", 6000)
+    args_text = plain_text(desc.get("args_text") or "", 4000)
+    result_text = plain_text(desc.get("result_text") or "", 6000)
+    if diff_text.strip():
+        blocks.append(f'<pre class="nb-step-diff">{html.escape(diff_text)}</pre>')
+    if args_text.strip():
+        blocks.append(f'<pre class="nb-step-args">{html.escape(args_text)}</pre>')
+    if result_text.strip():
+        blocks.append(f'<pre class="nb-step-output">{html.escape(result_text)}</pre>')
+    if not blocks:
+        return ""
+    return f'<div class="nb-step-detail">{"".join(blocks)}</div>'
+
+
+def _step_icon_html(kind: str, category: str = "") -> str:
+    if kind == "thinking":
+        return icon_svg_html("pencil")
+    if kind == "explore" or category in {"read", "search", "list"}:
+        return icon_svg_html("file-earmark-text")
+    if category in {"edit", "write"}:
+        return icon_svg_html("pencil")
+    if category == "command":
+        return icon_svg_html("file-earmark-code")
+    if kind == "narrative":
+        return icon_svg_html("file-earmark-text")
+    return icon_svg_html("file-earmark")
+
+
+def _render_tool_row(desc: dict[str, Any], *, inside_explore: bool = False) -> str:
+    status = str(desc.get("status") or "done")
+    status_label = str(desc.get("status_label") or "已完成")
+    verb = str(desc.get("verb") or "工具")
+    step_id = html.escape(str(desc.get("step_id") or desc.get("id") or ""))
+    icon_html = _step_icon_html("tool", str(desc.get("category") or ""))
+    target_html = _render_target_html(desc)
+
+    recovered_html = (
+        '<span class="nb-step-recovered">已恢复</span>'
+        if desc.get("recovered")
+        else ""
+    )
+    elapsed = desc.get("elapsed")
+    elapsed_html = (
+        f'<span class="nb-step-elapsed">{elapsed:.2f}s</span>'
+        if isinstance(elapsed, (int, float))
+        else ""
+    )
+
+    row_head = (
+        f'<span class="nb-step-icon">{icon_html}</span>'
+        f'<span class="nb-step-status is-{html.escape(status)}">{html.escape(status_label)}</span>'
+        '<span class="nb-step-dot">·</span>'
+        f'<span class="nb-step-verb">{html.escape(verb)}</span>'
+        + ('<span class="nb-step-dot">·</span>' if target_html else "")
+        + target_html
+        + recovered_html
+        + elapsed_html
+    )
+
+    detail_html = _render_tool_detail_block(desc)
+    row_cls = "nb-step-row nb-step-tool-row is-" + html.escape(status)
+    if inside_explore:
+        row_cls += " is-child"
+
+    if detail_html:
+        return (
+            f'<details class="nb-step-tool" data-step-id="{step_id}">'
+            f'<summary class="{row_cls}">{row_head}</summary>'
+            f"{detail_html}"
+            "</details>"
+        )
+    return f'<div class="{row_cls}" data-step-id="{step_id}">{row_head}</div>'
+
+
+def _render_timeline_step(step: dict[str, Any]) -> str:
+    kind = str(step.get("kind") or "notice")
+    step_id = html.escape(str(step.get("step_id") or ""))
+
+    if kind == "thinking":
+        label = "思考中" if step.get("pending") else "已思考"
+        preview = str(step.get("preview") or "")
+        content = str(step.get("content") or "")
+        cls = "nb-step-row nb-step-thinking" + (
+            " is-pending" if step.get("pending") else ""
+        )
+        return (
+            f'<details class="nb-step-thinking-details" data-step-id="{step_id}">'
+            f'<summary class="{cls}">'
+            f'<span class="nb-step-icon">{_step_icon_html("thinking")}</span>'
+            f'<span class="nb-step-status">{html.escape(label)}</span>'
+            '<span class="nb-step-dot">·</span>'
+            f'<span class="nb-step-preview">{html.escape(preview)}</span>'
+            "</summary>"
+            f'<div class="nb-step-thinking-body nb-md-body" data-md-pending="1">{html.escape(content)}</div>'
+            "</details>"
+        )
+
+    if kind == "explore":
+        label = str(step.get("label") or "已探索")
+        summary = str(step.get("summary") or "")
+        children_html = "".join(
+            _render_tool_row(child, inside_explore=True)
+            for child in (step.get("children") or [])
+        )
+        recovered_html = (
+            '<span class="nb-step-recovered">已恢复</span>'
+            if step.get("recovered")
+            else ""
+        )
+        pending_cls = " is-pending" if step.get("pending") else ""
+        return (
+            f'<details class="nb-step-explore" data-step-id="{step_id}">'
+            f'<summary class="nb-step-row nb-step-explore-summary{pending_cls}">'
+            f'<span class="nb-step-icon">{_step_icon_html("explore")}</span>'
+            f'<span class="nb-step-status">{html.escape(label)}</span>'
+            '<span class="nb-step-dot">·</span>'
+            f'<span class="nb-step-target">{html.escape(summary)}</span>'
+            f"{recovered_html}"
+            "</summary>"
+            f'<div class="nb-explore-children">{children_html}</div>'
+            "</details>"
+        )
+
+    if kind == "tool":
+        return _render_tool_row(step)
+
+    if kind == "narrative":
+        content = str(step.get("content") or "")
+        return (
+            f'<div class="nb-step-row nb-step-narrative" data-step-id="{step_id}">'
+            f'<span class="nb-step-icon">{_step_icon_html("narrative")}</span>'
+            f'<div class="nb-step-narrative-body nb-md-body" data-md-pending="1">{html.escape(content)}</div>'
+            "</div>"
+        )
+
+    label = str(step.get("label") or "提示")
+    content = str(step.get("content") or "")
+    return (
+        f'<div class="nb-step-row nb-step-notice" data-step-id="{step_id}">'
+        f'<span class="nb-step-icon">{_step_icon_html("notice")}</span>'
+        f'<span class="nb-step-status">{html.escape(label)}</span>'
+        '<span class="nb-step-dot">·</span>'
+        f'<span class="nb-step-target">{html.escape(content)}</span>'
+        "</div>"
+    )
+
+
+def _render_ticker_window(
+    ticker_rows: list[dict[str, Any]], step_count: int
+) -> str:
+    if not ticker_rows:
+        return ""
+    lines: list[str] = []
+    for row in ticker_rows:
+        status = html.escape(str(row.get("status") or "done"))
+        label = html.escape(str(row.get("label") or ""))
+        text = html.escape(str(row.get("text") or ""))
+        meta = html.escape(str(row.get("meta") or ""))
+        text_part = f'<span class="nb-ticker-text">{text}</span>' if text else ""
+        meta_part = f'<span class="nb-ticker-meta">{meta}</span>' if meta else ""
+        sep = '<span class="nb-step-dot">·</span>' if text_part else ""
+        lines.append(
+            f'<div class="nb-ticker-row is-{status}">'
+            f'<span class="nb-ticker-label">{label}</span>'
+            f"{sep}{text_part}{meta_part}"
+            "</div>"
+        )
+    expand_btn = (
+        f'<button type="button" class="nb-ticker-expand" data-ticker-expand="1">'
+        f"展开全部 {step_count} 步"
+        "</button>"
+        if step_count > 0
+        else ""
+    )
+    return (
+        '<div class="nb-ticker-shell">'
+        f'<div class="nb-ticker-window">{"".join(lines)}</div>'
+        f"{expand_btn}"
+        "</div>"
+    )
+
+
+def _render_turn_process(
+    turn_id: str,
+    raw_steps: list[dict[str, Any]],
+    *,
+    live: bool,
+    started_at: float | None,
+    ended_at: float | None,
+) -> str:
+    timeline = build_turn_timeline(
+        raw_steps,
+        live=live,
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+    if not timeline["steps"]:
+        return ""
+
+    status = str(timeline["status"] or "done")
+    state_text = str(timeline["state_text"] or "已完成")
+    meta_text = str(timeline["meta_text"] or "")
+    started_attr = (
+        f' data-started-at="{_num(started_at):.3f}"'
+        if live and isinstance(started_at, (int, float))
+        else ""
+    )
+    base_steps = int(timeline["step_count"] or 0)
+    base_tools = int(timeline["tool_count"] or 0)
+    dot_html = '<span class="nb-live-dot" aria-hidden="true"></span>' if live else ""
+    chevron_html = f'<span class="nb-turn-chevron">{icon_svg_html("chevron-right")}</span>'
+
+    steps_html = "".join(_render_timeline_step(step) for step in timeline["steps"])
+    ticker_html = (
+        _render_ticker_window(timeline["ticker_rows"], base_steps) if live else ""
+    )
+
+    return (
+        f'<div class="nb-turn-process is-{html.escape(status)}" '
+        f'data-turn-id="{html.escape(turn_id)}"{started_attr} '
+        f'data-step-count="{base_steps}" data-tool-count="{base_tools}">'
+        '<details class="nb-turn-disclosure">'
+        '<summary class="nb-turn-process-summary">'
+        f"{chevron_html}"
+        f"{dot_html}"
+        f'<span class="nb-turn-status">{html.escape(state_text)}</span>'
+        f'<span class="nb-turn-meta" data-pr-timer-elapsed="1">{html.escape(meta_text)}</span>'
+        "</summary>"
+        f'<div class="nb-timeline">{steps_html}</div>'
+        "</details>"
+        f"{ticker_html}"
+        "</div>"
+    )
+
+
 def _render_process(entry: dict[str, Any]) -> str:
+    # 独立单条 process entry 的兼容渲染入口。
     declared = entry.get("steps")
     raw_steps: list[dict[str, Any]] = declared if isinstance(declared, list) else []
     steps = [
@@ -498,52 +729,67 @@ def _render_process(entry: dict[str, Any]) -> str:
     ]
     if not steps:
         return ""
-    tool_count = sum(1 for step in steps if str(step.get("kind") or "") == "tool")
-    summary = (
-        f"已运行 {tool_count} 条命令" if tool_count else f"已处理 {len(steps)} 个事件"
-    )
     settled = bool(entry.get("settled", True))
-    started_at = entry.get("started_at")
-    state_cls = " is-live" if not settled else " is-settled"
-    time_attr = (
-        f' data-started-at="{_num(started_at):.3f}"'
-        if isinstance(started_at, (int, float))
-        else ""
+    started_at = (
+        _num(entry.get("started_at"))
+        if isinstance(entry.get("started_at"), (int, float))
+        else None
     )
-    parts: list[str] = []
-    for step in steps:
-        step_kind = str(step.get("kind") or "progress")
-        if step_kind == "tool" and isinstance(step.get("detail"), dict):
-            parts.append(_render_tool_step(step))
+    end_raw = entry.get("settled_at") or entry.get("updated_at")
+    ended_at = _num(end_raw) if isinstance(end_raw, (int, float)) else None
+    return _render_turn_process(
+        str(entry.get("turn_id") or ""),
+        steps,
+        live=not settled,
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+
+
+def _render_user_attachments(
+    attachments: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """拆分用户消息的图片缩略图与普通文件芯片 HTML。"""
+    img_nodes: list[str] = []
+    file_nodes: list[str] = []
+    for item in attachments:
+        if not isinstance(item, dict):
             continue
-        label = {
-            "thinking": "Thinking",
-            "tool": str(step.get("name") or "Tool"),
-            "progress": "Progress",
-        }.get(step_kind, step_kind.title())
-        parts.append(
-            f'<div class="nb-process-step nb-process-step-{html.escape(step_kind)}">'
-            f'<div class="nb-process-step-label">{html.escape(label)}</div>'
-            f'<div class="nb-process-step-body">{_escape_text(step.get("content") or "")}</div>'
-            "</div>"
+        kind = str(item.get("kind") or "file")
+        name = str(item.get("name") or "附件")
+        raw_path = str(item.get("path") or "")
+        if kind == "image":
+            url = str(item.get("url") or "").strip() or attachment_url(raw_path)
+            if url:
+                safe_url = html.escape(url, quote=True)
+                safe_name = html.escape(name, quote=True)
+                img_nodes.append(
+                    f'<button type="button" class="nb-user-img-btn" '
+                    f'data-lightbox-src="{safe_url}" title="点击查看大图 · {safe_name}">'
+                    f'<img src="{safe_url}" alt="{safe_name}" loading="lazy" />'
+                    "</button>"
+                )
+            else:
+                img_nodes.append(
+                    f'<span class="nb-user-img-missing">{html.escape(name)}</span>'
+                )
+            continue
+        file_nodes.append(
+            f'<span class="nb-user-file-chip" title="{html.escape(raw_path or name, quote=True)}">'
+            f"{html.escape(name)}"
+            "</span>"
         )
-    turn_id = html.escape(str(entry.get("turn_id") or ""))
-    return (
-        f'<article class="nb-msg nb-msg-process" data-turn-id="{turn_id}">'
-        f'<details class="nb-process-card{state_cls}"{time_attr}>'
-        '<summary class="nb-process-summary">'
-        '<span class="nb-process-icon">⌘</span>'
-        f'<span class="nb-process-count">{html.escape(summary)}</span>'
-        '<span class="nb-process-chevron">›</span>'
-        "</summary>"
-        f'<div class="nb-process-body">{"".join(parts)}</div>'
-        "</details>"
-        "</article>"
+    images_html = (
+        f'<div class="nb-user-images">{"".join(img_nodes)}</div>' if img_nodes else ""
     )
+    files_html = (
+        f'<div class="nb-user-files">{"".join(file_nodes)}</div>' if file_nodes else ""
+    )
+    return images_html, files_html
 
 
 def _render_chat(entry: dict[str, Any]) -> str:
-    # 功能：渲染单条用户或助手消息。
+    # 功能：渲染单条用户或助手交付消息；用户图片置于气泡上方、纯图不生成空文本气泡。
     role = str(entry.get("role") or "assistant")
     phase = str(entry.get("phase") or "")
     label = "User" if role == "user" else "Assistant"
@@ -559,31 +805,52 @@ def _render_chat(entry: dict[str, Any]) -> str:
     if entry.get("turn_id") not in (None, ""):
         data_attrs += f' data-turn-id="{html.escape(str(entry.get("turn_id")))}"'
     content = str(entry.get("content") or "")
-    preview_source = _html_preview_source(content) if role == "assistant" else ""
-    body_html = (
-        _build_html_preview(preview_source)
-        if preview_source
-        else _render_markdown_code_blocks(content)
+
+    attachments = entry.get("attachments")
+    images_html, files_html = (
+        _render_user_attachments(attachments)
+        if role == "user" and isinstance(attachments, list)
+        else ("", "")
     )
+
+    body_block = ""
+    if role == "assistant":
+        preview_source = _html_preview_source(content)
+        if preview_source:
+            body_block = f'<div class="nb-msg-body">{_build_html_preview(preview_source)}</div>'
+        else:
+            body_block = (
+                f'<div class="nb-msg-body nb-md-body" data-md-pending="1">'
+                f"{html.escape(content)}</div>"
+            )
+    elif content.strip():
+        body_block = (
+            f'<div class="nb-msg-body">{_render_markdown_code_blocks(content)}</div>'
+        )
+
     copy_button = ""
-    if role == "user" or phase == "final_answer":
+    if content.strip() and (role == "user" or phase == "final_answer"):
         copy_button = (
             '<button class="nb-msg-copy" type="button" title="Copy" aria-label="Copy message" '
             f'data-chat-copy="{html.escape(content, quote=True)}">'
             f"{icon_svg_html('copy')}"
             "</button>"
         )
+    extra_cls = " is-media-only" if (role == "user" and not content.strip()) else ""
     return (
-        f'<article class="nb-msg nb-msg-{html.escape(role)}"{data_attrs}>'
+        f'<article class="nb-msg nb-msg-{html.escape(role)}{extra_cls}"{data_attrs}>'
         f'<div class="nb-msg-meta"><span>{html.escape(label)}</span>{timestamp_html}</div>'
-        f'<div class="nb-msg-body">{body_html}</div>'
+        f"{images_html}"
+        f"{body_block}"
+        f"{files_html}"
         f"{copy_button}"
         "</article>"
     )
 
 
-def _turn_activity_meta(process_entries: list[dict[str, Any]]) -> tuple[bool, str]:
-    # 功能：计算 turn 过程区的运行状态和耗时文案。
+def _turn_timing_bounds(
+    entries: list[dict[str, Any]], process_entries: list[dict[str, Any]]
+) -> tuple[bool, float | None, float | None]:
     settled = True
     started_at: float | None = None
     ended_at: float | None = None
@@ -597,90 +864,105 @@ def _turn_activity_meta(process_entries: list[dict[str, Any]]) -> tuple[bool, st
             ended_at = (
                 _num(end_value) if ended_at is None else max(ended_at, _num(end_value))
             )
-    elapsed = ""
-    if isinstance(started_at, (int, float)) and isinstance(ended_at, (int, float)):
-        elapsed = _format_elapsed(_num(ended_at) - _num(started_at))
-    return settled, elapsed
+    for entry in entries:
+        ts = entry.get("ts_epoch")
+        if not isinstance(ts, (int, float)):
+            ts = _parse_timestamp_seconds(entry.get("timestamp"))
+        if isinstance(ts, (int, float)):
+            started_at = ts if started_at is None else min(started_at, ts)
+            ended_at = ts if ended_at is None else max(ended_at, ts)
+    return settled, started_at, ended_at
 
 
-def _render_turn_timeline_entry(entry: dict[str, Any]) -> str:
-    # 功能：渲染 turn 过程区内的单个事件。
-    if str(entry.get("kind") or "chat") == "process":
-        return _render_process(entry)
-    return _render_chat(entry)
+def _collect_turn_raw_steps(
+    turn_entries: list[dict[str, Any]], final_entry: dict[str, Any] | None
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """合并回合内的过程步骤，并将非交付类助手中间文本与句首 <think> 归入过程区。"""
+    raw_steps: list[dict[str, Any]] = []
+    cleaned_final = final_entry
 
+    for entry in turn_entries:
+        if entry is final_entry:
+            raw_content = str(entry.get("content") or "")
+            visible, inline_thinking = split_inline_thinking(raw_content)
+            if inline_thinking:
+                raw_steps.append({"kind": "thinking", "content": inline_thinking})
+            cleaned_final = {**entry, "content": visible} if visible != raw_content else entry
+            continue
 
-def _render_turn_card(
-    turn_id: str,
-    process_entries: list[dict[str, Any]],
-    content_html: str,
-    *,
-    live: bool,
-) -> str:
-    # 功能：渲染 turn 总折叠条，running 展开，settled 默认折叠。
-    if not content_html:
-        return ""
-    settled, elapsed = _turn_activity_meta(process_entries)
-    if live:
-        state_text = "正在处理" + (f" {elapsed}" if elapsed else "")
-    else:
-        state_text = "已处理" + (f" {elapsed}" if elapsed else "")
-    open_attr = " open" if live else ""
-    live_cls = " is-live" if live or not settled else " is-settled"
-    return (
-        f'<details class="nb-turn-card{live_cls}" data-turn-id="{html.escape(turn_id)}"{open_attr}>'
-        '<summary class="nb-turn-summary">'
-        f'<span class="nb-turn-state">{html.escape(state_text)}</span>'
-        '<span class="nb-turn-chevron">›</span>'
-        "</summary>"
-        f'<div class="nb-turn-body">{content_html}</div>'
-        "</details>"
-    )
+        kind = str(entry.get("kind") or "chat")
+        if kind == "process":
+            for step in entry.get("steps") or []:
+                if (
+                    isinstance(step, dict)
+                    and str(step.get("content") or "").strip() not in _PROCESS_NOISE_LINES
+                ):
+                    raw_steps.append(step)
+            continue
+
+        role = str(entry.get("role") or "")
+        if role == "user":
+            continue
+        # 非最终答案的 assistant 消息作为叙事步骤留在时间线内
+        msg_text = str(entry.get("content") or "").strip()
+        if msg_text:
+            raw_steps.append({"kind": "narrative", "content": msg_text})
+
+    return raw_steps, cleaned_final
 
 
 def _render_turn(turn_id: str, entries: list[dict[str, Any]]) -> str:
-    # 功能：按事件态渲染 turn；running 展开事件流，final 后折叠中间事件并外显最终回答。
+    # 功能：按单一回合渲染 User -> Process Timeline(含 Live Ticker) -> Final Answer -> 本轮写入。
     process_entries = [
         entry for entry in entries if str(entry.get("kind") or "chat") == "process"
     ]
-    chat_entries = [
-        entry for entry in entries if str(entry.get("kind") or "chat") != "process"
-    ]
-    final_entries = [
+    user_entries = [
         entry
-        for entry in chat_entries
-        if str(entry.get("role") or "") == "assistant"
+        for entry in entries
+        if str(entry.get("kind") or "chat") != "process"
+        and str(entry.get("role") or "") == "user"
+    ]
+    final_candidates = [
+        entry
+        for entry in entries
+        if str(entry.get("kind") or "chat") != "process"
+        and str(entry.get("role") or "") == "assistant"
         and str(entry.get("phase") or "") == "final_answer"
     ]
-    user_entries = [
-        entry for entry in chat_entries if str(entry.get("role") or "") == "user"
-    ]
-    if final_entries:
-        final_entry = final_entries[-1]
-        body = "".join(_render_chat(entry) for entry in user_entries)
-        hidden_entries = [
+    final_entry = final_candidates[-1] if final_candidates else None
+    settled, started_at, ended_at = _turn_timing_bounds(entries, process_entries)
+    live = final_entry is None and not settled
+
+    raw_steps, cleaned_final = _collect_turn_raw_steps(entries, final_entry)
+    process_html = _render_turn_process(
+        turn_id,
+        raw_steps,
+        live=live,
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+
+    body_parts: list[str] = [_render_chat(entry) for entry in user_entries]
+    if process_html:
+        body_parts.append(process_html)
+    if cleaned_final is not None and str(cleaned_final.get("content") or "").strip():
+        body_parts.append(_render_chat(cleaned_final))
+    elif not live:
+        # 仅当无过程也无 final_answer 标记时兜底渲染普通助手消息
+        fallback_assistant = [
             entry
             for entry in entries
-            if entry is not final_entry and str(entry.get("role") or "") != "user"
+            if str(entry.get("kind") or "chat") != "process"
+            and str(entry.get("role") or "") == "assistant"
+            and entry is not final_entry
         ]
-        hidden_html = "".join(
-            _render_turn_timeline_entry(entry) for entry in hidden_entries
-        )
-        body += _render_turn_card(turn_id, process_entries, hidden_html, live=False)
-        body += _render_chat(final_entry)
-        body += _render_written_files(written_files(entries))
-    else:
-        body_parts: list[str] = []
-        event_parts: list[str] = []
-        for entry in entries:
-            if str(entry.get("role") or "") == "user":
-                body_parts.append(_render_chat(entry))
-                continue
-            event_parts.append(_render_turn_timeline_entry(entry))
-        body_parts.append(
-            _render_turn_card(turn_id, process_entries, "".join(event_parts), live=True)
-        )
-        body = "".join(body_parts)
+        if fallback_assistant and not raw_steps:
+            body_parts.append(_render_chat(fallback_assistant[-1]))
+
+    if cleaned_final is not None or settled:
+        body_parts.append(_render_written_files(written_files(entries)))
+
+    body = "".join(body_parts)
     if not body:
         return ""
     return f'<section class="nb-turn" data-turn-id="{html.escape(turn_id)}">{body}</section>'
@@ -695,6 +977,8 @@ def entry_to_html(entry: dict[str, Any]) -> str:
 
 def entries_to_html(entries: list[dict[str, Any]]) -> str:
     if len(entries) <= 1:
+        if entries and str(entries[0].get("turn_id") or ""):
+            return _render_turn(str(entries[0].get("turn_id") or ""), entries)
         return "".join(entry_to_html(entry) for entry in entries)
     blocks: list[tuple[str, Any]] = []
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -797,11 +1081,36 @@ class ChatRuntime:
     def session_html(self, sid: str) -> str:
         return entries_to_html(self.message_cache.get(sid, []))
 
+    def turn_process_html(self, sid: str, turn_id: object) -> str:
+        """只重绘当前 turn 的过程区块，供前端增量 patch 保留用户折叠状态。"""
+        entries = [
+            e
+            for e in self.message_cache.get(sid, [])
+            if str(e.get("turn_id") or "") == str(turn_id)
+        ]
+        process_entries = [
+            e for e in entries if str(e.get("kind") or "chat") == "process"
+        ]
+        raw_steps, _ = _collect_turn_raw_steps(entries, None)
+        settled, started_at, ended_at = _turn_timing_bounds(entries, process_entries)
+        return _render_turn_process(
+            str(turn_id),
+            raw_steps,
+            live=not settled,
+            started_at=started_at,
+            ended_at=ended_at,
+        )
+
     def append_user_message(
-        self, sid: str, text: str, turn_id: object | None = None
+        self,
+        sid: str,
+        text: str,
+        turn_id: object | None = None,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> str:
         # 功能：追加用户消息并标记所属 turn。
-        entry = text_entry("user", text, now_text(), turn_id)
+        entry = text_entry("user", text, now_text(), turn_id, attachments=attachments)
         self.message_cache.setdefault(sid, []).append(entry)
         return entries_to_html([entry])
 
@@ -823,6 +1132,78 @@ class ChatRuntime:
             return
         entries.append(text_entry("assistant", token, now_text(), turn_id, "message"))
         self.streamed_sessions.add(sid)
+
+    def append_thinking_delta(
+        self, sid: str, turn_id: object, chunk: str
+    ) -> None:
+        """增量更新当前回合的思考过程步骤。"""
+        if not chunk:
+            return
+        entries = self.message_cache.setdefault(sid, [])
+        proc = find_process_entry(entries, turn_id)
+        if proc is not None and proc.get("steps"):
+            last = proc["steps"][-1]
+            if last.get("kind") == "thinking" and last.get("pending"):
+                last["content"] = f"{last.get('content') or ''}{chunk}"
+                proc["updated_at"] = now_epoch()
+                return
+        append_process_step(
+            entries,
+            turn_id,
+            {"kind": "thinking", "content": chunk, "pending": True},
+            open=False,
+            settled=False,
+        )
+
+    def finalize_thinking(
+        self, sid: str, turn_id: object, content: str
+    ) -> None:
+        """收口当前正在流式记录的思考步骤或追加完整思考步骤。"""
+        clean = str(content or "").strip()
+        if not clean:
+            return
+        entries = self.message_cache.setdefault(sid, [])
+        proc = find_process_entry(entries, turn_id)
+        if proc is not None and proc.get("steps"):
+            last = proc["steps"][-1]
+            if last.get("kind") == "thinking" and last.get("pending"):
+                last["content"] = clean
+                last["pending"] = False
+                proc["updated_at"] = now_epoch()
+                return
+            if last.get("kind") == "thinking" and str(last.get("content") or "").strip() == clean:
+                last["pending"] = False
+                return
+        append_process_step(
+            entries,
+            turn_id,
+            {"kind": "thinking", "content": clean, "pending": False},
+            open=False,
+            settled=False,
+        )
+
+    def promote_streamed_narrative(
+        self, sid: str, turn_id: object, content: str
+    ) -> None:
+        """把工具调用前产生的助手中间过渡文本从尾气泡收入过程时间线。"""
+        entries = self.message_cache.setdefault(sid, [])
+        if (
+            entries
+            and entries[-1].get("role") == "assistant"
+            and str(entries[-1].get("phase") or "") != "final_answer"
+            and str(entries[-1].get("turn_id") or "") == str(turn_id)
+        ):
+            entries.pop()
+        self.streamed_sessions.discard(sid)
+        clean = str(content or "").strip()
+        if clean:
+            append_process_step(
+                entries,
+                turn_id,
+                {"kind": "narrative", "content": clean},
+                open=False,
+                settled=False,
+            )
 
     def finalize_assistant(
         self, sid: str, content: str, turn_id: object | None = None
@@ -859,7 +1240,7 @@ class ChatRuntime:
             entries,
             turn_id,
             process_step(kind, content, name, detail),
-            open=True,
+            open=False,
             settled=False,
         )
 
@@ -894,6 +1275,7 @@ class ChatRuntime:
                 detail["status"] = "error" if is_error else "done"
                 if elapsed is not None:
                     detail["elapsed"] = round(_num(elapsed), 2)
+                entry["updated_at"] = now_epoch()
                 return
 
     def settle_process(self, sid: str, turn_id: object) -> None:
@@ -901,14 +1283,18 @@ class ChatRuntime:
         entries = self.message_cache.setdefault(sid, [])
         key = str(turn_id)
         found = False
+        now = now_epoch()
         for entry in reversed(entries):
             if (
                 entry.get("kind") == "process"
                 and str(entry.get("turn_id") or "") == key
             ):
+                for step in entry.get("steps") or []:
+                    if isinstance(step, dict) and step.get("pending"):
+                        step["pending"] = False
                 entry["settled"] = True
                 entry["open"] = False
-                entry["settled_at"] = now_epoch()
+                entry["settled_at"] = now
                 found = True
         if found:
             return

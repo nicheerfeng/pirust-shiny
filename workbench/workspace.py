@@ -1,11 +1,10 @@
-"""项目文件、会话分支与输入补全的交互入口。"""
+"""服务根目录文件树、左侧文件阅读/编辑面板、会话分支与输入补全的交互入口。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +14,44 @@ from shiny import reactive, render, ui
 from . import data
 from .agent import PROVIDER, native_thread_id, provider_sid
 from .config import projects
-from .project_files import children, completions, git_view, preview, project_path
+from .icons import pr_icon
+from .kernel import active_service_root
+from .project_files import (
+    completions,
+    project_path,
+    read_preview_payload,
+    read_raw_text,
+    safe_tree_path,
+    tree_nodes,
+    write_raw_text,
+)
 from .state import Workbench
 
 _REFERENCE = re.compile(r"#\[([0-9a-f-]{36})\]")
 _MARKDOWN = MarkdownIt("commonmark", {"html": False}).disable("image")
+_CODE_EXTS = {
+    ".py",
+    ".js",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".css",
+    ".html",
+    ".htm",
+    ".sql",
+    ".json",
+    ".jsonl",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".sh",
+    ".bat",
+    ".ps1",
+    ".xml",
+}
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
 
 
 def mounted_root(path: str) -> Path:
@@ -45,7 +77,7 @@ def expand_references(text: str) -> str:
     )
 
 
-def event_button(label: str, event: str, value: str = "open", **attributes: Any) -> Any:
+def event_button(label: Any, event: str, value: Any = "open", **attributes: Any) -> Any:
     return ui.tags.button(
         label,
         type="button",
@@ -54,192 +86,454 @@ def event_button(label: str, event: str, value: str = "open", **attributes: Any)
     )
 
 
+def _file_icon_name(ext: str) -> str:
+    low = ext.lower()
+    if low in _IMAGE_EXTS:
+        return "file-earmark-image"
+    if low in _CODE_EXTS:
+        return "file-earmark-code"
+    if low in {".md", ".markdown", ".txt", ".log", ".csv", ".tsv", ".docx", ".pdf"}:
+        return "file-earmark-text"
+    return "file-earmark"
+
+
 def register(wb: Workbench) -> None:
-    input, session = wb.input, wb.session
-    root = reactive.value[Path | None](None)
-    folder = reactive.value("")
-    files = reactive.value[list[tuple[str, bool]]]([])
-    selected = reactive.value("")
-    opened = reactive.value[list[str]]([])
-    content = reactive.value[tuple[str, str]](("text", "请选择文件"))
-    failures = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+    input, output, session = wb.input, wb.output, wb.session
+    ft_expanded = reactive.value[frozenset[str]](frozenset())
+    ft_selected = reactive.value("")
+    ft_editing = reactive.value(False)
+    failures = (OSError, ValueError, RuntimeError)
 
-    async def navigate(base: Path, relative: str) -> None:
-        items = await asyncio.to_thread(children, base, relative)
-        folder.set(relative)
-        files.set(items)
-
-    async def show_workspace(written: str = "") -> None:
-        relative = ""
-        result = ("text", "请选择文件")
-        try:
-            base = mounted_root(str(wb.read(wb.project_cwd)))
-            if written:
-                path = Path(written)
-                relative = (
-                    path.relative_to(base).as_posix()
-                    if path.is_absolute()
-                    else path.as_posix()
-                )
-                result = await asyncio.to_thread(preview, base, relative)
-            parent = Path(relative).parent.as_posix()
-            await navigate(base, "" if parent == "." else parent)
-        except failures as error:
-            wb.list_status.set(str(error))
-            return
-        root.set(base)
-        opened.set([relative] if relative else [])
-        selected.set(relative)
-        content.set(result)
-        ui.modal_show(
-            ui.modal(
-                ui.output_ui("pr_workspace_files"),
-                title=f"项目文件 · {base.name or base}",
-                size="xl",
-                easy_close=True,
-                footer=ui.modal_button("关闭"),
-            ),
-            session=session,
-        )
+    @reactive.extended_task
+    async def search_ft_nodes(
+        root_path: str, expanded_paths: set[str], keyword: str
+    ) -> list[dict[str, Any]]:
+        await asyncio.sleep(0.18)
+        return await asyncio.to_thread(tree_nodes, Path(root_path), expanded_paths, keyword)
 
     @reactive.effect
-    @reactive.event(input.pr_workspace_open)
-    async def open_workspace() -> None:
-        await show_workspace()
+    def _watch_ft_search() -> None:
+        wb.ft_revision.get()
+        keyword = str(wb.input_value("pr_ft_kw") or "").strip()
+        expanded_paths = set(ft_expanded.get())
+        search_ft_nodes.cancel()
+        if keyword:
+            search_ft_nodes(str(active_service_root()), expanded_paths, keyword)
+
+    session.on_ended(search_ft_nodes.cancel)
+
+    @reactive.effect
+    @reactive.event(input.pr_side_mode)
+    def _sync_side_mode() -> None:
+        mode = str(input.pr_side_mode() or "chat")
+        if mode in {"chat", "files"}:
+            wb.side_mode.set(mode)
+
+    @reactive.effect
+    @reactive.event(input.pr_ft_refresh)
+    def _ft_refresh() -> None:
+        wb.notify("已刷新文件树")
+        wb.touch_file_tree()
+
+    @reactive.effect
+    @reactive.event(input.pr_ft_collapse)
+    def _ft_collapse() -> None:
+        ft_expanded.set(frozenset())
+        ft_editing.set(False)
+        wb.notify("已全部折叠")
+
+    @reactive.effect
+    @reactive.event(input.pr_ft_toggle)
+    def _ft_toggle() -> None:
+        rel = str(input.pr_ft_toggle() or "").strip()
+        if not rel:
+            return
+        cur = set(ft_expanded.get())
+        if rel in cur:
+            cur = {
+                item for item in cur if item != rel and not item.startswith(rel + "/")
+            }
+        else:
+            cur.add(rel)
+        ft_expanded.set(frozenset(cur))
+
+    @reactive.effect
+    @reactive.event(input.pr_ft_open)
+    def _ft_open() -> None:
+        rel = str(input.pr_ft_open() or "").strip()
+        if not rel:
+            return
+        root = active_service_root()
+        target = safe_tree_path(root, rel)
+        if target is None or not target.is_file():
+            wb.notify("文件不存在或不在可浏览范围内")
+            return
+        ft_selected.set(rel)
+        ft_editing.set(False)
 
     @reactive.effect
     @reactive.event(input.pr_workspace_written)
     async def open_written_file() -> None:
-        await show_workspace(str(input.pr_workspace_written() or ""))
+        raw = str(input.pr_workspace_written() or "").strip()
+        if not raw:
+            return
+        root = active_service_root()
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = Path(str(wb.read(wb.project_cwd) or root)) / candidate
+        try:
+            resolved = candidate.resolve(strict=True)
+            rel = resolved.relative_to(root).as_posix()
+            safe = project_path(root, rel)
+        except (ValueError, OSError):
+            wb.notify("该文件不在当前服务根目录内，无法在左侧文件树中打开")
+            return
+        if not safe.is_file():
+            return
+        parents: set[str] = set(ft_expanded.get())
+        parent_parts = Path(rel).parent.parts
+        acc = ""
+        for part in parent_parts:
+            if not part or part == ".":
+                continue
+            acc = f"{acc}/{part}" if acc else part
+            parents.add(acc)
+        ft_expanded.set(frozenset(parents))
+        ft_selected.set(rel)
+        ft_editing.set(False)
+        wb.side_mode.set("files")
+        await session.send_custom_message("pr_side_mode_set", {"mode": "files"})
 
     @reactive.effect
-    @reactive.event(input.pr_workspace_item)
-    async def open_item() -> None:
-        base = root.get()
-        if base is None:
-            return
-        relative = str(input.pr_workspace_item() or "")
-        try:
-            await asyncio.to_thread(mounted_root, str(base))
-            path = await asyncio.to_thread(project_path, base, relative)
-            if path.is_dir():
-                await navigate(base, relative)
-            else:
-                result = await asyncio.to_thread(preview, base, relative)
-                opened.set(list(dict.fromkeys([*opened.get(), relative]))[-8:])
-                selected.set(relative)
-                content.set(result)
-        except failures as error:
-            content.set(("text", str(error)))
+    @reactive.event(input.pr_ft_copied)
+    def _ft_copied() -> None:
+        path_text = str(input.pr_ft_copied() or "").strip()
+        if path_text:
+            wb.notify(f"已复制路径：{path_text}", duration=2.4)
 
     @reactive.effect
-    @reactive.event(input.pr_workspace_changes)
-    async def changes() -> None:
-        base = root.get()
-        if base is None:
+    @reactive.event(input.pr_ft_edit)
+    def _ft_edit_enter() -> None:
+        rel = ft_selected.get()
+        if not rel:
             return
-        relative = selected.get() if input.pr_workspace_changes() == "file" else ""
-        try:
-            await asyncio.to_thread(mounted_root, str(base))
-            result = await asyncio.to_thread(git_view, base, relative)
-        except failures as error:
-            result = str(error)
-        content.set(("text", result))
+        ft_editing.set(True)
 
     @reactive.effect
-    @reactive.event(input.pr_workspace_selected)
-    async def select_opened_file() -> None:
-        relative = str(input.pr_workspace_selected() or "")
-        base = root.get()
-        if base is None or relative == selected.get() or relative not in opened.get():
+    @reactive.event(input.pr_ft_edit_cancel)
+    def _ft_edit_cancel() -> None:
+        ft_editing.set(False)
+
+    @reactive.effect
+    @reactive.event(input.pr_ft_save_payload)
+    async def _ft_save() -> None:
+        payload = input.pr_ft_save_payload()
+        if not isinstance(payload, dict):
             return
+        rel = str(payload.get("rel") or ft_selected.get() or "").strip()
+        content = str(payload.get("content") or "")
+        if not rel:
+            return
+        root = active_service_root()
         try:
-            result = await asyncio.to_thread(preview, mounted_root(str(base)), relative)
+            await asyncio.to_thread(write_raw_text, root, rel, content)
         except failures as error:
-            result = ("text", str(error))
-        selected.set(relative)
-        content.set(result)
+            wb.notify(f"保存失败：{error}")
+            return
+        ft_editing.set(False)
+        wb.notify(f"已保存：{Path(rel).name}")
+        wb.touch_file_tree()
 
     def download_name() -> str:
-        return Path(selected.get()).name or "file"
+        return Path(ft_selected.get()).name or "file"
 
     @render.download(filename=download_name)
     def pr_workspace_download() -> str:
-        base = root.get()
-        relative = selected.get()
-        if base is None or not relative:
+        root = active_service_root()
+        relative = ft_selected.get()
+        if not relative:
             raise ValueError("请先选择文件")
-        path = project_path(mounted_root(str(base)), relative)
+        path = project_path(root, relative)
         if not path.is_file():
             raise ValueError("请选择普通文件")
         return str(path)
 
+    @output(suspend_when_hidden=False)
     @render.ui
-    def pr_workspace_files() -> Any:
-        directory = folder.get()
-        mode, text = content.get()
-        label = selected.get()
-        if mode == "image":
-            body = ui.tags.img(src=text, alt=label, class_="workspace-image")
-        elif mode == "pdf":
-            body = ui.tags.iframe(
-                src=text, sandbox="", title=label, class_="workspace-document"
-            )
-        elif mode == "audio":
-            body = ui.tags.audio(src=text, controls=True, preload="none")
-        elif mode == "markdown":
-            body = ui.div(ui.HTML(_MARKDOWN.render(text)), class_="workspace-markdown")
-        else:
-            body = ui.tags.pre(text)
-        tabs = opened.get()
-        if tabs:
-            body = ui.navset_underline(
-                *[
-                    ui.nav_panel(
-                        Path(path).name, body if path == label else None, value=path
-                    )
-                    for path in tabs
-                ],
-                id="pr_workspace_selected",
-                selected=label,
-            )
-        parent = Path(directory).parent.as_posix()
+    def pr_ft_root_bar() -> Any:
+        wb.ft_revision.get()
+        root = active_service_root()
         return ui.div(
             ui.div(
-                event_button(
-                    "上一级", "pr_workspace_item", "" if parent == "." else parent
-                )
-                if directory
-                else None,
-                ui.tags.code(directory or "/"),
-                event_button("项目变更", "pr_workspace_changes", "project"),
-                event_button("文件差异", "pr_workspace_changes", "file")
-                if selected.get()
-                else None,
-                ui.download_link("pr_workspace_download", "下载文件")
-                if selected.get()
-                else None,
-                class_="workspace-tools",
+                pr_icon("folder2-open"),
+                ui.span(root.name or str(root), class_="pr-ft-root-name"),
+                class_="pr-ft-root-ident",
+                title=f"服务根目录：{root}",
             ),
             ui.div(
-                ui.div(
-                    *[
-                        event_button(
-                            ("▸ " if is_dir else "") + name,
-                            "pr_workspace_item",
-                            (Path(directory) / name).as_posix(),
-                        )
-                        for name, is_dir in files.get()
-                    ],
-                    ui.div("此目录为空", class_="workspace-empty")
-                    if not files.get()
-                    else None,
-                    class_="workspace-list",
+                ui.tags.button(
+                    pr_icon("arrow-clockwise"),
+                    type="button",
+                    class_="side-tool side-tool-icon",
+                    title="刷新文件树",
+                    aria_label="刷新文件树",
+                    onclick="Shiny.setInputValue('pr_ft_refresh', Math.random(), {priority: 'event'})",
                 ),
-                ui.div(ui.strong(selected.get()), body, class_="workspace-preview"),
-                class_="workspace-grid",
+                ui.tags.button(
+                    pr_icon("arrows-collapse"),
+                    type="button",
+                    class_="side-tool side-tool-icon",
+                    title="全部折叠",
+                    aria_label="全部折叠",
+                    onclick="Shiny.setInputValue('pr_ft_collapse', Math.random(), {priority: 'event'})",
+                ),
+                class_="pr-ft-head-actions",
             ),
-            class_="pr-workspace-modal",
+            class_="pr-ft-root-bar",
+        )
+
+    @output(suspend_when_hidden=False)
+    @render.ui
+    def pr_ft_tree() -> Any:
+        wb.ft_revision.get()
+        root = active_service_root()
+        kw = str(wb.input_value("pr_ft_kw") or "").strip()
+        expanded_set = set(ft_expanded.get())
+        nodes = (
+            search_ft_nodes.result()
+            if kw
+            else tree_nodes(root, expanded_set, "")
+        )
+        with reactive.isolate():
+            active = ft_selected.get()
+        rows: list[Any] = []
+        for node in nodes:
+            pad = 8 + int(node["depth"]) * 14
+            if node["is_dir"]:
+                caret_icon = "chevron-down" if node["expanded"] else "chevron-right"
+                folder_icon = "folder2-open" if node["expanded"] else "folder2"
+                rows.append(
+                    ui.div(
+                        ui.span(pr_icon(caret_icon), class_="vt-caret"),
+                        ui.span(pr_icon(folder_icon), class_="vt-ic is-dir"),
+                        ui.span(node["name"], class_="vt-name"),
+                        class_="vt-row vt-dir",
+                        style=f"padding-left:{pad}px;",
+                        title=node["abs"],
+                        **{
+                            "data-rel": node["rel"],
+                            "data-abs-path": node["abs"],
+                            "data-dir": "1",
+                        },
+                    )
+                )
+            else:
+                cls = "vt-row vt-file" + (" active" if node["rel"] == active else "")
+                rows.append(
+                    ui.div(
+                        ui.span(class_="vt-caret"),
+                        ui.span(pr_icon(_file_icon_name(node["ext"])), class_="vt-ic"),
+                        ui.span(node["name"], class_="vt-name"),
+                        ui.span(node["size"], class_="vt-size"),
+                        class_=cls,
+                        style=f"padding-left:{pad}px;",
+                        title=node["abs"],
+                        **{
+                            "data-rel": node["rel"],
+                            "data-abs-path": node["abs"],
+                            "data-dir": "0",
+                        },
+                    )
+                )
+        if not rows:
+            rows = [
+                ui.div(
+                    "无匹配文件" if kw else "当前目录为空",
+                    class_="pr-ft-empty-tree",
+                )
+            ]
+        return ui.TagList(*rows)
+
+    @output(suspend_when_hidden=False)
+    @render.ui
+    def pr_workspace_files() -> Any:
+        wb.ft_revision.get()
+        root = active_service_root()
+        current_rel = ft_selected.get()
+
+        if not current_rel:
+            return ui.div(
+                ui.div(
+                    ui.div(
+                        pr_icon("file-earmark-text"),
+                        ui.span("文件阅读", class_="pr-ft-reader-title"),
+                        ui.span("未选择文件", class_="pr-ft-meta"),
+                        class_="pr-ft-reader-ident",
+                        title=f"当前服务根目录：{root}",
+                    ),
+                    class_="pr-ft-reader-head",
+                ),
+                ui.div(
+                    ui.div(
+                        ui.div(pr_icon("file-earmark-text"), class_="pr-ft-empty-icon"),
+                        ui.div("点击左侧文件树中的文件开始阅读", class_="pr-ft-empty-title"),
+                        ui.div(
+                            f"当前服务根目录：{root.name or root}；支持 Markdown、代码、JSON/JSONL、DOCX、图片与 PDF，文本支持在线编辑，右键条目可复制绝对路径。",
+                            class_="pr-ft-empty-desc",
+                        ),
+                        class_="pr-ft-empty-card",
+                    ),
+                    class_="pr-ft-reader-empty",
+                ),
+                class_="pr-ft-reader-shell",
+            )
+
+        if ft_editing.get():
+            try:
+                raw_content = read_raw_text(root, current_rel)
+            except failures as error:
+                return ui.div(
+                    ui.div(
+                        ui.div(
+                            pr_icon("file-earmark-text"),
+                            ui.span("文件阅读", class_="pr-ft-reader-title"),
+                            ui.span("读取失败", class_="pr-ft-meta"),
+                            class_="pr-ft-reader-ident",
+                        ),
+                        class_="pr-ft-reader-head",
+                    ),
+                    ui.div(
+                        ui.div(f"无法进入编辑模式：{error}", class_="pr-ft-empty-title"),
+                        class_="pr-ft-reader-empty",
+                    ),
+                    class_="pr-ft-reader-shell",
+                )
+            return ui.div(
+                ui.div(
+                    ui.div(
+                        pr_icon("pencil"),
+                        ui.span("文件阅读", class_="pr-ft-reader-title"),
+                        ui.tags.code(current_rel, class_="pr-ft-crumb"),
+                        ui.span("编辑中 · Ctrl+S 保存", class_="pr-ft-meta"),
+                        class_="pr-ft-reader-ident",
+                    ),
+                    ui.div(
+                        ui.tags.button(
+                            pr_icon("floppy"),
+                            "保存",
+                            type="button",
+                            class_="pr-reader-btn pr-reader-btn-primary",
+                            data_pr_ft_save="",
+                        ),
+                        event_button(
+                            "取消",
+                            "pr_ft_edit_cancel",
+                            "cancel",
+                            class_="pr-reader-btn",
+                        ),
+                        class_="pr-ft-reader-actions",
+                    ),
+                    class_="pr-ft-reader-head",
+                ),
+                ui.div(
+                    ui.tags.textarea(
+                        raw_content,
+                        id="pr_ft_edit_text",
+                        class_="form-control pr-ft-editor",
+                        spellcheck="false",
+                        data_ft_rel=current_rel,
+                    ),
+                    class_="pr-ft-reader-body is-editing",
+                ),
+                class_="pr-ft-reader-shell",
+            )
+
+        try:
+            payload = read_preview_payload(root, current_rel)
+        except failures as error:
+            return ui.div(
+                ui.div(
+                    ui.div(
+                        pr_icon("file-earmark-text"),
+                        ui.span("文件阅读", class_="pr-ft-reader-title"),
+                        ui.span("读取失败", class_="pr-ft-meta"),
+                        class_="pr-ft-reader-ident",
+                    ),
+                    class_="pr-ft-reader-head",
+                ),
+                ui.div(
+                    ui.div(f"无法读取文件：{error}", class_="pr-ft-empty-title"),
+                    class_="pr-ft-reader-empty",
+                ),
+                class_="pr-ft-reader-shell",
+            )
+
+        kind = str(payload.get("kind") or "text")
+        text = str(payload.get("text") or "")
+        info = str(payload.get("info") or "")
+        abs_path = str(payload.get("abs_path") or "")
+
+        if kind == "image":
+            body = ui.div(
+                ui.tags.img(src=str(payload.get("url") or ""), alt=current_rel, class_="pr-ft-image"),
+                class_="pr-ft-media",
+            )
+        elif kind == "pdf":
+            body = ui.tags.iframe(
+                src=str(payload.get("url") or ""),
+                sandbox="",
+                title=current_rel,
+                class_="pr-ft-pdf",
+            )
+        elif kind == "audio":
+            body = ui.div(
+                ui.tags.audio(src=str(payload.get("url") or ""), controls=True, preload="none"),
+                class_="pr-ft-media",
+            )
+        elif kind == "markdown":
+            body = ui.div(ui.HTML(_MARKDOWN.render(text)), class_="pr-ft-markdown")
+        elif kind == "binary":
+            body = ui.div(text, class_="pr-ft-empty-desc")
+        else:
+            body = ui.tags.pre(text, class_="pr-ft-pre")
+
+        trunc_banner = (
+            ui.div("内容超过单次预览上限，已截断显示；可点击「下载」查看完整文件。", class_="pr-ft-trunc-note")
+            if payload.get("truncated")
+            else None
+        )
+
+        return ui.div(
+            ui.div(
+                ui.div(
+                    pr_icon(_file_icon_name(str(payload.get("ext") or ""))),
+                    ui.span("文件阅读", class_="pr-ft-reader-title"),
+                    ui.tags.code(current_rel, class_="pr-ft-crumb", title=abs_path),
+                    ui.span(info, class_="pr-ft-meta") if info else None,
+                    class_="pr-ft-reader-ident",
+                ),
+                ui.div(
+                    ui.tags.button(
+                        pr_icon("pencil"),
+                        "编辑",
+                        type="button",
+                        class_="pr-reader-btn",
+                        onclick="Shiny.setInputValue('pr_ft_edit', Math.random(), {priority: 'event'})",
+                    )
+                    if payload.get("editable")
+                    else None,
+                    ui.download_link(
+                        "pr_workspace_download",
+                        "下载",
+                        class_="pr-reader-btn pr-reader-link",
+                    ),
+                    class_="pr-ft-reader-actions",
+                ),
+                class_="pr-ft-reader-head",
+            ),
+            trunc_banner,
+            ui.div(body, class_="pr-ft-reader-body"),
+            class_="pr-ft-reader-shell",
         )
 
     @reactive.effect
@@ -247,13 +541,14 @@ def register(wb: Workbench) -> None:
     async def open_branches() -> None:
         sid = str(wb.read(wb.active_sid) or "")
         if not sid or sid.startswith("draft:"):
-            wb.list_status.set("先打开一个有历史的会话，再查看分支")
+            wb.notify("先打开一个有历史的会话，再查看分支")
             return
         try:
             thread = data.get(native_thread_id(sid))
+            mounted_root(thread.cwd)
             nodes = await asyncio.to_thread(data.branch_nodes, thread)
         except failures as error:
-            wb.list_status.set(str(error))
+            wb.notify(str(error))
             return
         depth: dict[str, int] = {}
         rows = []
@@ -313,7 +608,7 @@ def register(wb: Workbench) -> None:
                     "pr_insert", {"text": draft, "replace": True}
                 )
         except (OSError, ValueError, TypeError, RuntimeError) as error:
-            wb.list_status.set(f"分叉失败：{error}")
+            wb.notify(f"分叉失败：{error}")
 
     @reactive.effect
     @reactive.event(input.pr_completion_query)

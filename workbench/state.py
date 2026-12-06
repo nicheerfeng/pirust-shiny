@@ -20,6 +20,7 @@ from typing import Any
 
 from shiny import Inputs, Outputs, Session, reactive, ui
 
+from .api import attachment_url
 from .agent import (
     PirustService,
     PirustSettings,
@@ -98,23 +99,24 @@ class Workbench:
         self.archived_list = reactive.value([])
         self.active_sid = reactive.value("")
         self.active_title = reactive.value("新会话")
-        self.search_open = reactive.value(False)
         self.project_collapsed = reactive.value(frozenset())
         self.threads_expanded = reactive.value(False)
-        self.list_status = reactive.value("正在载入会话…")
         self.threads_loading = reactive.value(True)
         self.settings_open = reactive.value(False)
         self.settings_status = reactive.value("")
         self.settings_revision = reactive.value(0)
         self.expanded_provider = ""  # 最近保存后保持展开的服务商名称
         self.sidebar_revision = reactive.value(0)
-        # 项目目录选择器（进程内浏览，不弹系统对话框）
+        # 项目/服务根目录选择器（进程内浏览，不弹系统对话框）
         self.picker_open = reactive.value(False)
+        self.picker_mode = reactive.value("project")  # "project" | "service_root"
         self.picker_path = reactive.value("")
         self.picker_parent = reactive.value("")
         self.picker_dirs = reactive.value([])
         self.picker_drives = reactive.value([])
         self.picker_error = reactive.value("")
+        self.side_mode = reactive.value("chat")  # "chat" | "files"
+        self.ft_revision = reactive.value(0)
         self.queued: dict[str, list[tuple[str, list[dict], str]]] = {}
         self._closed = False
 
@@ -144,8 +146,37 @@ class Workbench:
             return default
         return str(value or default)
 
+    def notify(
+        self, text: str, *, kind: str = "auto", duration: float | None = None
+    ) -> None:
+        """统一向页面右下角发送非阻塞通知，取代侧栏底部状态行。"""
+        msg = str(text or "").strip()
+        if not msg or self._closed:
+            return
+        resolved = kind
+        if resolved == "auto":
+            if any(token in msg for token in ("失败", "错误")):
+                resolved = "error"
+            elif any(token in msg for token in ("无法", "请先", "请等", "不在", "最多", "正在运行", "缺少", "不可用")):
+                resolved = "warning"
+            else:
+                resolved = "message"
+        if duration is None:
+            resolved_duration = (
+                5.0 if resolved == "error" else (3.5 if resolved == "warning" else 2.5)
+            )
+        else:
+            resolved_duration = duration
+        with contextlib.suppress(RuntimeError, ValueError, AttributeError):
+            ui.notification_show(
+                msg, duration=resolved_duration, type=resolved, session=self.session
+            )
+
     def touch_sidebar(self) -> None:
         self.sidebar_revision.set(self.read(self.sidebar_revision) + 1)
+
+    def touch_file_tree(self) -> None:
+        self.ft_revision.set(self.read(self.ft_revision) + 1)
 
     # ── 会话列表 ──────────────────────────────────────────────────────────────
 
@@ -176,13 +207,10 @@ class Workbench:
                 self.runtime.set_meta(meta)
         self.threads_loading.set(False)
 
-    # 在侧栏交互中同步更新会话列表与统计。
+    # 在侧栏交互中同步更新会话列表，不再向侧栏写入统计条数。
     def refresh_threads(self) -> None:
         metas, archived = self._read_thread_lists()
         self._apply_thread_lists(metas, archived)
-        self.list_status.set(
-            f"{len(metas)} 个会话" + (f"，{len(archived)} 个已归档" if archived else "")
-        )
 
     # ── 客户端 ────────────────────────────────────────────────────────────────
 
@@ -230,6 +258,7 @@ class Workbench:
         token: str = "",
         turn_id: str = "",
         placeholder_text: str = "",
+        clear_stream: bool = False,
     ) -> None:
         await self.session.send_custom_message(
             "pr_chat_renderer",
@@ -239,6 +268,7 @@ class Workbench:
                 "html": html_block,
                 "token": token,
                 "turn_id": turn_id,
+                "clear_stream": bool(clear_stream),
                 "host_id": "pr_chat_renderer_host",
                 "placeholder_id": "pr_chat_renderer_placeholder",
                 "placeholder_text": placeholder_text,
@@ -280,11 +310,29 @@ class Workbench:
                 "draft": bool(sid and sid.startswith("draft:")),
             },
         )
+        queued_rows = []
+        for idx, (q_text, q_atts, _) in enumerate(self.queued.get(sid, [])):
+            summary = " ".join(str(q_text or "").split())[:44]
+            if not summary:
+                summary = f"[{len(q_atts)} 个附件]"
+            elif q_atts:
+                summary = f"{summary} (+{len(q_atts)}附件)"
+            thumb = ""
+            for att in q_atts or []:
+                if isinstance(att, dict) and att.get("kind") == "image":
+                    thumb = attachment_url(str(att.get("path") or ""))
+                    if thumb:
+                        break
+            row_payload: dict[str, Any] = {"idx": idx, "label": summary}
+            if thumb:
+                row_payload["thumb"] = thumb
+            queued_rows.append(row_payload)
         await self.session.send_custom_message(
             "pr_draft",
             {
                 "key": self.draft_key(sid, self.read(self.project_cwd)),
-                "queued": len(self.queued.get(sid, [])),
+                "queued": len(queued_rows),
+                "queued_items": queued_rows,
             },
         )
         await self.push_context_usage(sid)
@@ -355,7 +403,7 @@ class Workbench:
                 messages = await asyncio.to_thread(read_thread_messages, row) if row else []
                 html_block = self.runtime.load_history(sid, messages)
             except Exception as exc:
-                self.list_status.set(f"会话恢复失败：{exc}")
+                self.notify(f"会话恢复失败：{exc}", kind="error")
                 html_block = self.runtime.load_history(
                     sid, [{"role": "assistant", "content": f"会话恢复失败：{exc}"}]
                 )
@@ -464,11 +512,9 @@ class Workbench:
         self, sid: str, text: str, attachments: list[dict], prompt: str
     ) -> None:
         turn_id = uuid.uuid4().hex[:8]
-        display_text = text
-        if attachments:
-            names = "、".join(a["name"] for a in attachments)
-            display_text = f"{text}\n\n[附件：{names}]" if text else f"[附件：{names}]"
-        self.runtime.append_user_message(sid, display_text, turn_id)
+        self.runtime.append_user_message(
+            sid, text, turn_id, attachments=attachments
+        )
         self.runtime.mark_generating(sid)
         task = asyncio.create_task(self.run_turn(sid, prompt, turn_id, attachments))
         self.runtime.task_cache[sid] = task
@@ -483,9 +529,6 @@ class Workbench:
         finalized = False
         try:
             service = self.service(sid)
-            self.runtime.append_process_event(
-                sid, turn_id, "progress", "pi-rust 回合开始", "pi-rust"
-            )
             await self.push_renderer(
                 "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
             )
@@ -498,10 +541,57 @@ class Workbench:
                 )
             answer_parts: list[str] = []
             tool_started: dict[str, float] = {}
+            last_think_patch = 0.0
             async for kind, item in service.stream_turn_items(prompt, image_paths):
                 current_sid = service.settings.thread_id or sid
                 if sid.startswith("draft:") and current_sid != sid:
                     current_sid = sid
+                if kind == "thinking":
+                    chunk = str(item or "")
+                    if chunk:
+                        self.runtime.append_thinking_delta(current_sid, turn_id, chunk)
+                        now_m = time.monotonic()
+                        if now_m - last_think_patch >= 0.12:
+                            last_think_patch = now_m
+                            await self.push_renderer(
+                                "process_patch",
+                                sid=current_sid,
+                                turn_id=turn_id,
+                                html_block=self.runtime.turn_process_html(
+                                    current_sid, turn_id
+                                ),
+                            )
+                    continue
+                if kind == "thinking_done":
+                    content = str(item or "").strip()
+                    if content:
+                        self.runtime.finalize_thinking(current_sid, turn_id, content)
+                        last_think_patch = time.monotonic()
+                        await self.push_renderer(
+                            "process_patch",
+                            sid=current_sid,
+                            turn_id=turn_id,
+                            html_block=self.runtime.turn_process_html(
+                                current_sid, turn_id
+                            ),
+                        )
+                    continue
+                if kind == "narrative":
+                    content = str(item or "").strip()
+                    answer_parts.clear()
+                    self.runtime.promote_streamed_narrative(
+                        current_sid, turn_id, content
+                    )
+                    await self.push_renderer(
+                        "process_patch",
+                        sid=current_sid,
+                        turn_id=turn_id,
+                        html_block=self.runtime.turn_process_html(
+                            current_sid, turn_id
+                        ),
+                        clear_stream=True,
+                    )
+                    continue
                 if kind == "tool":
                     payload = item if isinstance(item, dict) else {}
                     name = str(payload.get("name") or "工具")
@@ -533,9 +623,12 @@ class Workbench:
                             call_id=call_id,
                         )
                     await self.push_renderer(
-                        "hydrate",
+                        "process_patch",
                         sid=current_sid,
-                        html_block=self.runtime.session_html(current_sid),
+                        turn_id=turn_id,
+                        html_block=self.runtime.turn_process_html(
+                            current_sid, turn_id
+                        ),
                     )
                     continue
                 if kind == "event":
@@ -549,9 +642,12 @@ class Workbench:
                             current_sid, turn_id, event_kind, line, "pi-rust"
                         )
                         await self.push_renderer(
-                            "hydrate",
+                            "process_patch",
                             sid=current_sid,
-                            html_block=self.runtime.session_html(current_sid),
+                            turn_id=turn_id,
+                            html_block=self.runtime.turn_process_html(
+                                current_sid, turn_id
+                            ),
                         )
                     continue
                 if kind == "delta":
@@ -616,7 +712,10 @@ class Workbench:
             status = (
                 f"已停止：{title}" if stopped else failure or f"已完成：{title}{refresh_error}"
             )
-            self.list_status.set(status)
+            self.notify(
+                status,
+                kind="error" if (failure and not stopped) else ("warning" if stopped else "message"),
+            )
             pending = self.queued.get(sid)
             if pending:
                 text, attachments, prompt = pending.pop(0)
@@ -670,14 +769,12 @@ class Workbench:
                 if metas is not None:
                     items, archived = metas
                     self._apply_thread_lists(items, archived)
-                    status = f"{len(items)} 个会话"
-                    if archived:
-                        status += f"，{len(archived)} 个已归档"
                 else:
                     self.threads_loading.set(False)
-                self.list_status.set(status)
+                    if status:
+                        self.notify(status, kind="error")
             if hint:
-                self.list_status.set(hint)
+                self.notify(hint, kind="warning", duration=5)
             self.touch_sidebar()
             await reactive.flush()
         if not self._closed:

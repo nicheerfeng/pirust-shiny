@@ -22,8 +22,10 @@ from .kernel import (
     SYSTEM_PROMPT_FILE,
     VERSION,
     WORKSPACE,
+    active_service_root,
     read_object,
     save_object,
+    validate_service_root,
     workspace_path,
 )
 
@@ -661,8 +663,52 @@ def appearance() -> dict[str, str]:
     }
 
 
-# 一次保存运行器和外观，保留其他设置。
-def save_general_settings(runner: str, density: str, font: str, language: str) -> None:
+def is_in_service_root(raw_path: str, root: Path | None = None) -> bool:
+    """判断路径是否位于当前服务根目录内。"""
+    base = (root or active_service_root()).resolve()
+    try:
+        candidate = Path(raw_path).expanduser().resolve()
+    except OSError:
+        return False
+    return candidate.is_relative_to(base)
+
+
+def split_projects_by_service_root(items: list[dict] | None = None) -> tuple[list[dict], list[dict]]:
+    """把已挂载项目拆分为：服务根目录内可见项目、根目录外隐藏项目。"""
+    root = active_service_root()
+    source = projects() if items is None else items
+    visible: list[dict] = []
+    hidden: list[dict] = []
+    for entry in source:
+        if is_in_service_root(str(entry.get("path") or ""), root):
+            visible.append(entry)
+        else:
+            hidden.append(entry)
+    return visible, hidden
+
+
+def service_root() -> str:
+    """返回当前生效的服务根目录路径字符串。"""
+    return str(active_service_root())
+
+
+def save_service_root(raw_path: str) -> Path:
+    """校验并持久化服务根目录到 settings.json。"""
+    resolved = validate_service_root(raw_path)
+    settings = dict(_document(DEFAULTS))
+    settings["serviceRoot"] = str(resolved)
+    save_object(DEFAULTS, settings)
+    return resolved
+
+
+# 一次保存运行器、服务根目录和外观，保留其他设置。
+def save_general_settings(
+    runner: str,
+    density: str,
+    font: str,
+    language: str,
+    service_root_path: str | None = None,
+) -> None:
     if (
         density not in {"normal", "compact"}
         or font not in {"normal", "large"}
@@ -670,6 +716,8 @@ def save_general_settings(runner: str, density: str, font: str, language: str) -
     ):
         raise ValueError("无效的外观设置")
     settings = dict(_document(DEFAULTS))
+    if service_root_path is not None and service_root_path.strip():
+        settings["serviceRoot"] = str(validate_service_root(service_root_path))
     if runner:
         settings["runner"] = runner
     else:

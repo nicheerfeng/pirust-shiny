@@ -16,11 +16,26 @@
 		if (window.__prAppBound) return;
 		window.__prAppBound = true;
 
-		window.Shiny.addCustomMessageHandler("pr_clear_attachments", (msg) => {
-			var host = document.getElementById(msg.input_id || "pr_chat_attachments");
-			if (!host) return;
-			var field = host.querySelector('input[type="file"]') || host;
-			if (field && field.type === "file") field.value = "";
+		function attachmentInput() {
+			return document.querySelector(
+				'#pr_chat_attachments[type="file"], #pr_chat_attachments input[type="file"]',
+			);
+		}
+		window.Shiny.addCustomMessageHandler("pr_clear_attachments", (_msg) => {
+			var field = attachmentInput();
+			if (!field) return;
+			field.value = "";
+			var group = field.closest(".input-group");
+			var text = group ? group.querySelector('input[type="text"]') : null;
+			if (text) text.value = "";
+			var bar = field
+				.closest(".shiny-input-container")
+				?.querySelector(".progress-bar");
+			if (bar) {
+				bar.style.width = "0%";
+				bar.style.visibility = "hidden";
+			}
+			window.PiRustAgent?.syncComposeUi?.();
 		});
 
 		// ── 模型选择器：搜索 + 列表 ────────────────────────────────
@@ -145,8 +160,124 @@
 				renderModelList(e.target.value);
 			}
 		});
+		function closeImageMenu() {
+			var menu = document.getElementById("pr-img-context-menu");
+			if (menu) menu.hidden = true;
+		}
+		function openLightbox(src, name) {
+			var box = document.getElementById("pr-lightbox");
+			var img = box ? box.querySelector(".pr-lightbox-img") : null;
+			if (!box || !img || !src) return;
+			var titleEl = box.querySelector(".pr-lightbox-title");
+			if (titleEl) titleEl.textContent = name || "图片预览";
+			img.alt = name || "图片预览";
+			img.src = src;
+			box.hidden = false;
+		}
+		function closeLightbox() {
+			var box = document.getElementById("pr-lightbox");
+			if (!box) return;
+			box.hidden = true;
+			var img = box.querySelector(".pr-lightbox-img");
+			if (img) img.removeAttribute("src");
+		}
+		function notifyImageCopy(ok, reason) {
+			window.Shiny?.setInputValue(
+				"pr_img_copied",
+				{ ok: Boolean(ok), reason: reason || "", ts: Date.now() },
+				{ priority: "event" },
+			);
+		}
+		async function imageToPngBlob(src, imgEl) {
+			try {
+				var resp = await fetch(src);
+				var rawBlob = await resp.blob();
+				if (rawBlob.type === "image/png") return rawBlob;
+				if (typeof createImageBitmap === "function") {
+					var bmp = await createImageBitmap(rawBlob);
+					try {
+						var c1 = document.createElement("canvas");
+						c1.width = bmp.width;
+						c1.height = bmp.height;
+						c1.getContext("2d").drawImage(bmp, 0, 0);
+						return await new Promise((resolve, reject) =>
+							c1.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encode failed"))), "image/png"),
+						);
+					} finally {
+						bmp.close?.();
+					}
+				}
+			} catch (_fetchErr) {
+				// Fall back to rendering the loaded <img> element into an offscreen canvas.
+			}
+			var el = imgEl;
+			if (!el || !el.complete || !el.naturalWidth) {
+				el = await new Promise((resolve, reject) => {
+					var tmp = new Image();
+					tmp.crossOrigin = "anonymous";
+					tmp.onload = () => resolve(tmp);
+					tmp.onerror = () => reject(new Error("图片加载失败"));
+					tmp.src = src;
+				});
+			}
+			var canvas = document.createElement("canvas");
+			canvas.width = el.naturalWidth || el.width || 1;
+			canvas.height = el.naturalHeight || el.height || 1;
+			canvas.getContext("2d").drawImage(el, 0, 0);
+			return await new Promise((resolve, reject) =>
+				canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG 编码失败"))), "image/png"),
+			);
+		}
+		async function copyImageToClipboard(src, imgEl) {
+			if (!src) return;
+			if (!navigator.clipboard || typeof navigator.clipboard.write !== "function" || typeof ClipboardItem === "undefined") {
+				notifyImageCopy(false, "浏览器剪贴板 API 不可用");
+				return;
+			}
+			try {
+				var pngBlob = await imageToPngBlob(src, imgEl);
+				await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+				notifyImageCopy(true, "");
+			} catch (err) {
+				notifyImageCopy(false, err?.message || "写入剪贴板被拒绝");
+			}
+		}
 		document.addEventListener("keydown", (e) => {
-			if (e.key === "Escape") closeModelPicker();
+			if (e.key === "Escape") {
+				closeModelPicker();
+				closeImageMenu();
+				closeLightbox();
+			}
+		});
+		window.addEventListener("scroll", closeImageMenu, true);
+		document.addEventListener("contextmenu", (e) => {
+			if (!e.target.closest?.(".pr-root")) return;
+			var imgTarget = null;
+			var trigger = e.target.closest?.("[data-lightbox-src], .nb-chat-host img, #pr-lightbox .pr-lightbox-img");
+			if (!trigger) return;
+			if (trigger.tagName === "IMG") {
+				imgTarget = trigger;
+			} else {
+				imgTarget = trigger.querySelector("img");
+			}
+			var src = trigger.getAttribute("data-lightbox-src") || imgTarget?.getAttribute("src") || "";
+			if (!src) return;
+			e.preventDefault();
+			var ftMenu = document.getElementById("pr-ft-context-menu");
+			if (ftMenu) ftMenu.hidden = true;
+			var menu = document.getElementById("pr-img-context-menu");
+			if (!menu) return;
+			var inLightbox = Boolean(e.target.closest?.("#pr-lightbox"));
+			var previewItem = menu.querySelector("[data-pr-img-ctx-op='preview']");
+			if (previewItem) previewItem.hidden = inLightbox;
+			menu.dataset.imgSrc = src;
+			menu.dataset.imgName = imgTarget?.getAttribute("alt") || "";
+			menu.hidden = false;
+			var rect = menu.getBoundingClientRect();
+			var left = Math.min(e.clientX, Math.max(8, window.innerWidth - rect.width - 8));
+			var top = Math.min(e.clientY, Math.max(8, window.innerHeight - rect.height - 8));
+			menu.style.left = left + "px";
+			menu.style.top = top + "px";
 		});
 		window.Shiny.addCustomMessageHandler("pr_model_catalog", (msg) => {
 			modelCatalog = msg.items || [];
@@ -157,9 +288,80 @@
 				renderModelList(search ? search.value : "");
 			}
 		});
+		document.addEventListener("change", (e) => {
+			if (e.target && e.target.id === "pr_model") syncModelLabel();
+		});
 		if (!window.__prModelLabelTimer) {
 			window.__prModelLabelTimer = setInterval(syncModelLabel, 400);
 		}
+		document.addEventListener("click", (e) => {
+			if (!e.target.closest?.(".pr-root")) {
+				closeImageMenu();
+				return;
+			}
+			var imgCtxBtn = e.target.closest?.("#pr-img-context-menu [data-pr-img-ctx-op]");
+			if (imgCtxBtn) {
+				var menu = document.getElementById("pr-img-context-menu");
+				var op = imgCtxBtn.getAttribute("data-pr-img-ctx-op");
+				var ctxSrc = menu?.dataset.imgSrc || "";
+				var ctxName = menu?.dataset.imgName || "";
+				closeImageMenu();
+				if (op === "copy" && ctxSrc) {
+					copyImageToClipboard(ctxSrc, null);
+				} else if (op === "preview" && ctxSrc) {
+					openLightbox(ctxSrc, ctxName);
+				}
+				return;
+			}
+			closeImageMenu();
+			var lbCopy = e.target.closest?.("[data-pr-lightbox-copy]");
+			if (lbCopy) {
+				var box = document.getElementById("pr-lightbox");
+				var lbImg = box ? box.querySelector(".pr-lightbox-img") : null;
+				if (lbImg && lbImg.getAttribute("src")) {
+					copyImageToClipboard(lbImg.getAttribute("src"), lbImg);
+				}
+				return;
+			}
+			var zoomTrigger = e.target.closest?.("[data-lightbox-src]");
+			if (zoomTrigger) {
+				var src = zoomTrigger.getAttribute("data-lightbox-src") || "";
+				var name = zoomTrigger.querySelector("img")?.getAttribute("alt") || "";
+				openLightbox(src, name);
+				return;
+			}
+			var lb = document.getElementById("pr-lightbox");
+			if (lb && !lb.hidden && (e.target === lb || e.target.closest?.(".pr-lightbox-close"))) {
+				closeLightbox();
+				return;
+			}
+			var attRemove = e.target.closest?.("[data-pr-att-remove]");
+			if (attRemove) {
+				var idx = attRemove.getAttribute("data-pr-att-remove");
+				var field = attachmentInput();
+				if (field && field.files && field.files.length && typeof DataTransfer !== "undefined") {
+					var dt = new DataTransfer();
+					Array.from(field.files).forEach((f, i) => {
+						if (String(i) !== String(idx)) dt.items.add(f);
+					});
+					field.files = dt.files;
+					if (!dt.files.length) field.value = "";
+				}
+				window.Shiny?.setInputValue("pr_attachment_remove", idx, {
+					priority: "event",
+				});
+				window.PiRustAgent?.syncComposeUi?.();
+				return;
+			}
+			var qRemove = e.target.closest?.("[data-pr-queue-remove]");
+			if (qRemove) {
+				window.Shiny?.setInputValue(
+					"pr_queue_remove",
+					qRemove.getAttribute("data-pr-queue-remove"),
+					{ priority: "event" },
+				);
+			}
+		});
 
 		window.Shiny.addCustomMessageHandler("pr_copy_text", (msg) => {
 			if (msg.text && navigator.clipboard)
