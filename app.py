@@ -61,7 +61,6 @@ def load_config() -> WebConfig:
 
 prepare()
 data.initialize()
-ensure_default_project()
 
 CONFIG = load_config()
 MODEL_CHOICES, PI_DEFAULT_MODEL, PI_DEFAULT_EFFORT = PirustService.ui_options()

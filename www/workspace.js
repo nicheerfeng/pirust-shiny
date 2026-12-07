@@ -723,27 +723,37 @@
 			if (field === "text") node.textContent = shown;
 			else node.setAttribute(field, shown);
 		}
-		function translateLabels() {
+		function translateLabels(scope) {
 			const langKey = language === "en" ? "languageEn" : "languageHans";
-			const root = document.querySelector(".pr-root");
+			const root = scope || document.querySelector(".pr-root");
 			if (!root) return;
-			root.lang = language;
+			if (!scope) root.lang = language;
 			for (const node of root.querySelectorAll(".settings-row-label,.settings-row-title,.settings-row-desc,.settings-pill,#pr_settings_panel option,.picker-empty,#pr_chat_renderer_placeholder,.picker-go,.pr-modal-btn")) {
 				if (!node.children.length) translateField(node, "text");
 			}
 			for (const node of root.querySelectorAll("button[title],button[aria-label],[placeholder],[role=separator]")) {
 				for (const field of ["title", "aria-label", "placeholder"]) translateField(node, field);
 			}
-			for (const label of document.querySelectorAll(
-				".pr-root [data-language-hans]",
+			for (const label of root.querySelectorAll(
+				"[data-language-hans]",
 			)) {
 				if (label.textContent !== label.dataset[langKey]) label.textContent = label.dataset[langKey];
 			}
 		}
 		if (window.jQuery) {
-			window
-				.jQuery(document)
-				.on("shiny:value", () => requestAnimationFrame(translateLabels));
+			const dirty = new Set();
+			let scheduled = false;
+			window.jQuery(document).on("shiny:value", event => {
+				if (!event.target.closest?.(".pr-root")) return;
+				dirty.add(event.target);
+				if (scheduled) return;
+				scheduled = true;
+				requestAnimationFrame(() => {
+					scheduled = false;
+					for (const output of dirty) if (output.isConnected) translateLabels(output);
+					dirty.clear();
+				});
+			});
 		}
 		shiny.addCustomMessageHandler("pr_workspace_appearance", (message) => {
 			language = message.language || "zh-Hans";
@@ -1222,7 +1232,7 @@
 			if (!box) return;
 			shiny.setInputValue(
 				"pr_ft_save_payload",
-				{ rel: box.dataset.ftRel || "", content: box.value || "" },
+				{ rel: box.dataset.ftRel, root: box.dataset.ftRoot, version: box.dataset.ftVersion, content: box.value },
 				{ priority: "event" },
 			);
 		}

@@ -238,7 +238,9 @@ def register(wb: Workbench) -> None:
             return
         root = active_service_root()
         try:
-            await asyncio.to_thread(write_raw_text, root, rel, content)
+            if not ft_editing.get() or rel != ft_selected.get() or str(root) != payload.get("root"):
+                raise ValueError("编辑目标已改变，未保存")
+            await asyncio.to_thread(write_raw_text, root, rel, content, str(payload.get("version") or ""))
         except failures as error:
             wb.notify(f"保存失败：{error}")
             return
@@ -392,7 +394,7 @@ def register(wb: Workbench) -> None:
 
         if ft_editing.get():
             try:
-                raw_content = read_raw_text(root, current_rel)
+                raw_content, version = read_raw_text(root, current_rel)
             except failures as error:
                 return ui.div(
                     ui.div(
@@ -444,6 +446,8 @@ def register(wb: Workbench) -> None:
                         class_="form-control pr-ft-editor",
                         spellcheck="false",
                         data_ft_rel=current_rel,
+                        data_ft_version=version,
+                        data_ft_root=str(root),
                     ),
                     class_="pr-ft-reader-body is-editing",
                 ),

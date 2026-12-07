@@ -995,13 +995,11 @@ def provider_cards(providers: dict, expanded: str = "") -> Any:
 def build_settings(
     *,
     open: bool,
-    providers: dict,
     runners: list[dict],
     runner_selected: str,
     runner_hint: str,
     platform_text: str,
     binary_name: str,
-    provider_expanded: str = "",
     section: str = "general",
     appearance: dict[str, str] | None = None,
     system_prompt: str = "",
@@ -1195,7 +1193,7 @@ def build_settings(
     panes = [
         ui.div(body, class_="settings-pane", data_settings_page=name,
                **({"hidden": True} if name != active_section else {}))
-        for name, body in (("general", general_body), ("models", provider_cards(providers, provider_expanded)), ("prompts", prompts_body))
+        for name, body in (("general", general_body), ("models", ui.output_ui("pr_settings_models")), ("prompts", prompts_body))
     ]
 
     return ui.div(

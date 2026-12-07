@@ -525,7 +525,11 @@ def register(wb: Workbench) -> None:
             return
 
         if not sid:
-            sid = await wb.create_thread()
+            try:
+                sid = await wb.create_thread()
+            except (ValueError, OSError) as exc:
+                wb.notify(f"无法新建会话：{exc}")
+                return
         queue = wb.runtime.is_generating(sid)
         if queue and len(wb.queued.get(sid, [])) >= 5:
             wb.notify("最多排队五条消息")

@@ -45,7 +45,7 @@ from .kernel import (
     windows_drives,
 )
 from .state import Workbench
-from .ui import build_picker_panel, build_settings
+from .ui import build_picker_panel, build_settings, provider_cards
 
 
 # 注册设置保存事件及面板输出。
@@ -78,7 +78,7 @@ def register_settings(wb: Workbench) -> None:
         current_cwd = str(wb.read(wb.project_cwd) or "")
         if not current_cwd or not is_in_service_root(current_cwd, Path(new_root)):
             visible_projects, _ = split_projects_by_service_root()
-            wb.project_cwd.set(visible_projects[0]["path"] if visible_projects else new_root)
+            wb.project_cwd.set(visible_projects[0]["path"] if visible_projects else "")
         wb.refresh_threads()
         wb.touch_sidebar()
         wb.touch_file_tree()
@@ -104,7 +104,6 @@ def register_settings(wb: Workbench) -> None:
             return
         new_root = service_root()
         changed_root = new_root != prev_root
-        wb.settings_revision.set(wb.settings_revision.get() + 1)
         wb.settings_status.set("通用设置已保存")
         await session.send_custom_message("pr_workspace_appearance", appearance())
         if changed_root:
@@ -318,7 +317,6 @@ def register_settings(wb: Workbench) -> None:
             wb.picker_open.set(False)
             wb.picker_error.set("")
             ui.update_text("pr_service_root_input", value=str(resolved), session=session)
-            wb.settings_revision.set(wb.settings_revision.get() + 1)
             wb.settings_status.set(f"服务根目录已设置为：{resolved}")
             _sync_after_service_root_change(str(resolved))
             return
@@ -428,19 +426,22 @@ def register_settings(wb: Workbench) -> None:
     # 按当前设置页与服务商状态渲染面板。
     @output
     @render.ui
+    def pr_settings_models() -> Any:
+        wb.settings_revision.get()
+        return provider_cards(providers(), wb.expanded_provider)
+
+    @output
+    @render.ui
     def pr_settings_panel() -> Any:
         if not wb.settings_open.get():
             return None
-        wb.settings_revision.get()
         return build_settings(
             open=True,
-            providers=providers(),
             runners=discover_runners(),
             runner_selected=runner_choice(),
             runner_hint=binary_problem() or "",
             platform_text=describe_platform(),
             binary_name=resolve_binary().name,
-            provider_expanded=wb.expanded_provider,
             section=wb.read_input("pr_settings_section", "general"),
             appearance=appearance(),
             system_prompt=system_prompt(),

@@ -31,7 +31,7 @@ from .agent import (
 from .config import (
     appearance,
     binary_problem,
-    project_paths,
+    split_projects_by_service_root,
     projects,
     public_catalog,
     recent,
@@ -95,7 +95,9 @@ class Workbench:
         self.runtime.pool = self.pool
 
         # ── 响应式状态 ────────────────────────────────────────────────────────
-        self.project_cwd = reactive.value(defaults.cwd)
+        visible, _ = split_projects_by_service_root()
+        current = next((item["path"] for item in visible if Path(item["path"]) == Path(defaults.cwd) and Path(item["path"]).is_dir()), "")
+        self.project_cwd = reactive.value(current)
         self.thread_list = reactive.value([])
         self.archived_list = reactive.value([])
         self.active_sid = reactive.value("")
@@ -441,20 +443,15 @@ class Workbench:
     async def create_thread(self, target_cwd: str | None = None) -> str:
         sid = f"draft:{uuid.uuid4().hex[:10]}"
         title = "新会话"
-        raw_cwd = (
-            target_cwd
-            or self.read(self.project_cwd)
-            or (project_paths() or [str(self.defaults.cwd)])[0]
-        )
-        if target_cwd:
-            cwd = str(workspace_path(raw_cwd))
-            self.project_cwd.set(cwd)
-        else:
-            try:
-                cwd = str(workspace_path(raw_cwd))
-            except (ValueError, OSError):
-                cwd = str(workspace_path(str(self.defaults.cwd)))
-                self.project_cwd.set(cwd)
+        raw_cwd = target_cwd or self.read(self.project_cwd)
+        if not raw_cwd:
+            raise ValueError("请先选择或添加项目")
+        path = workspace_path(str(raw_cwd))
+        visible, _ = split_projects_by_service_root()
+        if not any(Path(item["path"]).resolve() == path for item in visible):
+            raise ValueError("项目已不可用，请重新选择项目")
+        cwd = str(path)
+        self.project_cwd.set(cwd)
         meta = ThreadMeta(sid, title, cwd=cwd, source="draft", provider="pi-rust")
         self.runtime.set_meta(meta)
         self.runtime.message_cache[sid] = []

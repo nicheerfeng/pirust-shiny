@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import base64
+import codecs
+import hashlib
+import re
+import stat
+import tempfile
+import threading
 import json
 import os
 import subprocess
@@ -16,6 +22,7 @@ from .kernel import BIN_ROOT, DATA, WORKSPACE
 
 _PREVIEW_MAX_BYTES = 1_500_000
 _MEDIA_MAX_BYTES = 4 * 1024 * 1024
+_EDITOR_WRITE_LOCK = threading.Lock()
 
 _IMAGES = {
     ".png": "image/png",
@@ -343,9 +350,8 @@ def is_editable_file(root: Path, relative: str, max_bytes: int = _PREVIEW_MAX_BY
     )
 
 
-def read_raw_text(root: Path, relative: str, max_bytes: int = _PREVIEW_MAX_BYTES) -> str:
+def _editor_bytes(path: Path, max_bytes: int = _PREVIEW_MAX_BYTES) -> bytes:
     """读取可编辑文本原文。"""
-    path = project_path(root, relative)
     if not path.is_file():
         raise ValueError("请选择普通文件")
     with path.open("rb") as handle:
@@ -354,17 +360,55 @@ def read_raw_text(root: Path, relative: str, max_bytes: int = _PREVIEW_MAX_BYTES
         raise ValueError("二进制文件不支持文本编辑")
     if len(raw) > max_bytes:
         raise ValueError(f"文件超过 {format_size(max_bytes)}，暂不支持在线编辑")
-    return raw.decode("utf-8-sig", errors="replace")
+    return raw
 
 
-def write_raw_text(root: Path, relative: str, content: str) -> None:
+def read_raw_text(root: Path, relative: str) -> tuple[str, str]:
+    raw = _editor_bytes(project_path(root, relative))
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("文件不是有效 UTF-8，仅支持预览") from exc
+    if len(set(re.findall(r"\r\n|\r|\n", text))) > 1:
+        raise ValueError("文件使用混合换行符，仅支持预览")
+    return text, hashlib.sha256(raw).hexdigest()
+
+
+def write_raw_text(root: Path, relative: str, content: str, version: str) -> None:
     """把在线编辑内容写回磁盘文件。"""
     path = project_path(root, relative)
     if not path.is_file():
         raise ValueError("文件不存在或不是普通文件")
     if path.suffix.lower() not in EDITABLE_EXT:
         raise ValueError("该文件类型暂不支持在线编辑")
-    path.write_text(str(content or ""), encoding="utf-8")
+    with _EDITOR_WRITE_LOCK:
+        raw = _editor_bytes(path)
+        if hashlib.sha256(raw).hexdigest() != version:
+            raise ValueError("磁盘文件已改变，未覆盖。请保留草稿并重新打开文件。")
+        original = raw.decode("utf-8-sig")
+        endings = set(re.findall(r"\r\n|\r|\n", original))
+        if len(endings) > 1:
+            raise ValueError("不支持编辑混合换行符文件")
+        newline = next(iter(endings), os.linesep)
+        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        data = normalized.replace("\n", newline).encode("utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8")
+        if len(data) > _PREVIEW_MAX_BYTES:
+            raise ValueError("保存内容超过在线编辑大小限制")
+        if data == raw:
+            return
+        temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        temp_path = Path(temporary.name)
+        try:
+            with temporary:
+                temporary.write(data)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.chmod(temp_path, stat.S_IMODE(path.stat().st_mode))
+            if _editor_bytes(path) != raw:
+                raise ValueError("磁盘文件已改变，未覆盖")
+            os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
 
 def read_preview_payload(root: Path, relative: str) -> dict[str, Any]:
