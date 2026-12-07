@@ -680,18 +680,64 @@
 		}
 		document.body.dataset.prWorkspaceBound = "1";
 		const shiny = window.Shiny;
+		document.addEventListener("click", event => {
+			const tab = event.target.closest("[data-settings-tab]");
+			const panel = tab?.closest(".settings-panel");
+			if (!panel || tab.hasAttribute("aria-current")) return;
+			const section = tab.dataset.settingsTab;
+			panel.dataset.prSettingsSection = section;
+			for (const item of panel.querySelectorAll("[data-settings-tab]")) {
+				item.classList.toggle("is-active", item === tab);
+				if (item === tab) item.setAttribute("aria-current", "page");
+				else item.removeAttribute("aria-current");
+			}
+			for (const page of panel.querySelectorAll("[data-settings-page]")) page.hidden = page.dataset.settingsPage !== section;
+			shiny.setInputValue("pr_settings_section", section, { priority: "event" });
+		});
 		let language = "zh-Hans";
+		const english = new Map(Object.entries({
+			"当前平台": "Current platform", "运行器": "Runtime", "状态": "Status", "就绪": "Ready", "不可用": "Unavailable",
+			"决定「自动」时加载哪个可执行文件": "Determines which executable is used in automatic mode.",
+			"自动（按当前系统）": "Automatic (current platform)", "左侧": "Left", "右侧": "Right", "标准": "Standard", "加大": "Large",
+			"紧凑": "Compact", "信息密度": "Interface density", "对话字号": "Chat font size", "取消": "Cancel", "前往": "Go",
+			"关闭": "Close", "折叠侧栏": "Collapse sidebar", "展开侧栏": "Expand sidebar", "调整侧栏宽度": "Resize sidebar",
+			"拖动调整侧栏宽度": "Drag to resize the sidebar", "会话分支": "Conversation tree", "会话分支：切换或从历史节点继续": "Switch branches or continue from an earlier message",
+			"输入本地目录路径或点击浏览选择": "Enter a local path or click Browse", "新文件夹名": "New folder name",
+			"输入路径后回车或点「前往」": "Enter a path and press Enter or click Go", "这个目录下没有子文件夹": "This folder has no subfolders",
+			"选择一个会话，或在项目目录内点击 + 新建会话": "Select a conversation or click + in a project to start one.",
+			"搜索未归档会话的标题或正文…": "Search unarchived conversations…", "技能": "Skills", "选择会话": "Select a conversation",
+			"输入任务；/ 查看命令，@ 引用文件，$ 提及技能...": "Enter a task; / for commands, @ for files, $ for skills...",
+		}));
+		const original = new WeakMap();
+		function translateField(node, field) {
+			const current = field === "text" ? node.textContent : node.getAttribute(field);
+			if (!current) return;
+			const fields = original.get(node) || {};
+			const source = fields[field]?.shown === current ? fields[field].source : current;
+			const translated = english.get(source) || (source.startsWith("已加载 ") ? `Loaded ${source.slice(4)}` : source.endsWith(" · 非本机平台") ? source.replace("非本机平台", "non-native platform") : null);
+			if (!translated) return;
+			const shown = language === "en" ? translated : source;
+			fields[field] = { source, shown };
+			original.set(node, fields);
+			if (current === shown) return;
+			if (field === "text") node.textContent = shown;
+			else node.setAttribute(field, shown);
+		}
 		function translateLabels() {
-			const langKey =
-				language === "en"
-					? "languageEn"
-					: language === "zh-Hant"
-						? "languageHant"
-						: "languageHans";
+			const langKey = language === "en" ? "languageEn" : "languageHans";
+			const root = document.querySelector(".pr-root");
+			if (!root) return;
+			root.lang = language;
+			for (const node of root.querySelectorAll(".settings-row-label,.settings-row-title,.settings-row-desc,.settings-pill,#pr_settings_panel option,.picker-empty,#pr_chat_renderer_placeholder,.picker-go,.pr-modal-btn")) {
+				if (!node.children.length) translateField(node, "text");
+			}
+			for (const node of root.querySelectorAll("button[title],button[aria-label],[placeholder],[role=separator]")) {
+				for (const field of ["title", "aria-label", "placeholder"]) translateField(node, field);
+			}
 			for (const label of document.querySelectorAll(
 				".pr-root [data-language-hans]",
 			)) {
-				label.textContent = label.dataset[langKey];
+				if (label.textContent !== label.dataset[langKey]) label.textContent = label.dataset[langKey];
 			}
 		}
 		if (window.jQuery) {

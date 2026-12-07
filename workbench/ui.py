@@ -42,7 +42,7 @@ TITLE = "选择项目目录"
 def _panel_dependency() -> HTMLDependency:
     return HTMLDependency(
         name="pirust-workbench",
-        version="3.0.0",
+        version="3.0.1",
         source={"subdir": str(ASSET_DIR)},
         stylesheet=[
             {"href": "tokens.css"},
@@ -64,7 +64,6 @@ def localized(text: str, english: str, traditional: str) -> Any:
     return ui.span(
         text,
         data_language_en=english,
-        data_language_hant=traditional,
         data_language_hans=text,
     )
 
@@ -1012,6 +1011,7 @@ def build_settings(
     active = " active" if open else ""
     active_section = section if section in {"general", "models", "prompts"} else "general"
     runner_options = {"": "自动（按当前系统）"}
+    settings_select_width = "min(260px, 40vw)"
     for item in runners:
         suffix = "" if item["matches_host"] else " · 非本机平台"
         runner_options[item["id"]] = f"{item['label']}{suffix}"
@@ -1068,6 +1068,7 @@ def build_settings(
                     None,
                     choices=runner_options,
                     selected=runner_selected,
+                    width=settings_select_width,
                 ),
             ),
             settings_row(
@@ -1118,7 +1119,7 @@ def build_settings(
         ui.div(
             settings_row(
                 localized("侧栏位置", "Sidebar position", "側欄位置"),
-                ui.input_select("pr_sidebar_position", None, choices={"left": "左侧", "right": "右侧"}),
+                ui.input_select("pr_sidebar_position", None, choices={"left": "左侧", "right": "右侧"}, width=settings_select_width),
             ),
             settings_row(
                 localized("界面语言", "Interface language", "介面語言"),
@@ -1127,10 +1128,10 @@ def build_settings(
                     None,
                     choices={
                         "zh-Hans": "简体中文",
-                        "zh-Hant": "繁體中文",
                         "en": "English",
                     },
                     selected=appearance.get("language", "zh-Hans"),
+                    width=settings_select_width,
                 ),
             ),
             settings_row(
@@ -1140,6 +1141,7 @@ def build_settings(
                     None,
                     choices={"normal": "标准", "compact": "紧凑"},
                     selected=appearance.get("density"),
+                    width=settings_select_width,
                 ),
             ),
             settings_row(
@@ -1149,6 +1151,7 @@ def build_settings(
                     None,
                     choices={"normal": "标准", "large": "加大"},
                     selected=appearance.get("font"),
+                    width=settings_select_width,
                 ),
             ),
             class_="settings-card",
@@ -1178,10 +1181,7 @@ def build_settings(
                 class_="settings-rail-item"
                 + (" is-active" if name == active_section else ""),
                 aria_current="page" if name == active_section else None,
-                onclick=(
-                    "Shiny.setInputValue('pr_settings_section', "
-                    f"{json.dumps(name)}, {{priority: 'event'}})"
-                ) if name != active_section else None,
+                data_settings_tab=name,
             )
             for name, label in (
                 ("general", localized("通用", "General", "通用")),
@@ -1192,12 +1192,11 @@ def build_settings(
         class_="settings-rail",
     )
 
-    if active_section == "models":
-        pane = provider_cards(providers, provider_expanded)
-    elif active_section == "prompts":
-        pane = prompts_body
-    else:
-        pane = general_body
+    panes = [
+        ui.div(body, class_="settings-pane", data_settings_page=name,
+               **({"hidden": True} if name != active_section else {}))
+        for name, body in (("general", general_body), ("models", provider_cards(providers, provider_expanded)), ("prompts", prompts_body))
+    ]
 
     return ui.div(
         ui.div(
@@ -1219,7 +1218,7 @@ def build_settings(
             ),
             ui.div(
                 rail,
-                ui.div(pane, class_="settings-pane"),
+                *panes,
                 class_="settings-sheet-body",
             ),
             class_="settings-sheet",

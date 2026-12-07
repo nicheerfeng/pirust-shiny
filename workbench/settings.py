@@ -441,7 +441,7 @@ def register_settings(wb: Workbench) -> None:
             platform_text=describe_platform(),
             binary_name=resolve_binary().name,
             provider_expanded=wb.expanded_provider,
-            section=wb.input_value("pr_settings_section", "general"),
+            section=wb.read_input("pr_settings_section", "general"),
             appearance=appearance(),
             system_prompt=system_prompt(),
             service_root_value=service_root(),

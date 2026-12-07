@@ -657,9 +657,7 @@ def appearance() -> dict[str, str]:
     return {
         "density": "compact" if saved.get("density") == "compact" else "normal",
         "font": "large" if saved.get("font") == "large" else "normal",
-        "language": str(saved["language"])
-        if saved.get("language") in ("en", "zh-Hant")
-        else "zh-Hans",
+        "language": "en" if saved.get("language") == "en" else "zh-Hans",
     }
 
 
@@ -712,7 +710,7 @@ def save_general_settings(
     if (
         density not in {"normal", "compact"}
         or font not in {"normal", "large"}
-        or language not in {"zh-Hans", "zh-Hant", "en"}
+        or language not in {"zh-Hans", "en"}
     ):
         raise ValueError("无效的外观设置")
     settings = dict(_document(DEFAULTS))

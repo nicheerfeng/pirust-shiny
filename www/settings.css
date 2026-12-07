@@ -66,6 +66,9 @@
 }
 
 /* 内容区：左侧分区，右侧单页 */
+.pr-root .settings-pane[hidden] { display: none; }
+.pr-root .settings-pane { scrollbar-gutter: stable; }
+
 .pr-root .settings-sheet-body {
 	flex: 1;
 	min-height: 0;
@@ -274,6 +277,16 @@
 
 .pr-root .settings-row-control .form-group {
 	width: auto;
+}
+
+.pr-root .settings-row-control:has(:is(#pr_settings_runner, #pr_sidebar_position, #pr_workspace_language, #pr_workspace_density, #pr_workspace_font)) {
+	width: min(260px, 52%);
+	min-width: 0;
+}
+.pr-root .settings-row-control .form-group:has(:is(#pr_settings_runner, #pr_sidebar_position, #pr_workspace_language, #pr_workspace_density, #pr_workspace_font)),
+.pr-root .settings-row-control :is(#pr_settings_runner, #pr_sidebar_position, #pr_workspace_language, #pr_workspace_density, #pr_workspace_font) {
+	width: 100%;
+	min-width: 0;
 }
 
 .pr-root .settings-row-control .selectize-control,
