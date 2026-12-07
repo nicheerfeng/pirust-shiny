@@ -84,8 +84,6 @@ MODEL_PROTOCOLS = ("openai-completions", "openai-responses", "anthropic-messages
 ISOLATED_FLAGS = (
     "--no-extensions",
     "--no-mcp",
-    "--no-skills",
-    "--no-prompt-templates",
     "--no-themes",
     "--no-approve",
     "--extension-runtime",
@@ -399,6 +397,7 @@ class PiConnection:
         disconnected,
         *,
         system_prompt_file: Path | None = None,
+        skill_dirs: tuple[Path, ...] = (),
     ) -> PiConnection:
         args = [
             str(binary),
@@ -410,6 +409,9 @@ class PiConnection:
         ]
         if system_prompt_file is not None:
             args.extend(["--append-system-prompt", str(system_prompt_file)])
+        for skill_dir in skill_dirs:
+            if skill_dir.is_dir():
+                args.extend(["--skill", str(skill_dir)])
         args.extend(
             ["--session", str(session_file)]
             if session_file

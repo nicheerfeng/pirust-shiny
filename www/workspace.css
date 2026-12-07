@@ -418,68 +418,85 @@
 	margin-top: 4px;
 }
 
-.pr-root .workbench-completions button {
-	color: var(--td-text);
+.pr-root .workbench-completions {
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: calc(100% + 6px);
+	z-index: 420;
+	max-height: min(320px, 45vh);
+	overflow-y: auto;
+	padding: 5px;
+	border: 1px solid var(--td-border-strong);
 	background: var(--td-surface);
-	border: 1px solid var(--td-border);
-	border-radius: 0.4rem;
-	padding: 0.25rem 0.55rem;
-	font-size: 0.8rem;
-	cursor: pointer;
-}
-
-.pr-root .workbench-completions button:hover,
-.pr-branch-list .branch-row button:hover {
-	background: var(--td-surface-hover);
-}
-
-.pr-branch-list .branch-row button {
-	color: var(--td-text);
-	background: var(--td-surface);
-	border: 1px solid var(--td-border);
-	border-radius: 0.4rem;
-	padding: 0.25rem 0.55rem;
-	font-size: 0.8rem;
-	cursor: pointer;
-}
-
-.pr-root .workbench-completions button {
-	display: block;
-	width: 100%;
-	text-align: start;
-	overflow-wrap: anywhere;
-}
-
-.pr-root .project-repository > .side-section-title {
-	padding-inline: 0.55rem;
-}
-
-.pr-branch-list .branch-row {
+	border-radius: 12px;
+	box-shadow: var(--td-shadow-lg);
 	display: flex;
-	gap: 0.4rem;
-	align-items: center;
-	border-bottom: 1px solid var(--td-border);
-	padding: 0.35rem 0.15rem;
-	color: var(--td-text);
+	flex-direction: column;
+	gap: 2px;
 }
 
-.pr-branch-list .branch-row span {
-	flex: 1;
+.pr-root .workbench-completions .pr-comp-item {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	width: 100%;
+	padding: 6px 9px;
+	border: 1px solid transparent;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--td-text);
+	text-align: start;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+	transition: background 100ms ease, border-color 100ms ease;
+}
+
+.pr-root .workbench-completions .pr-comp-item:hover,
+.pr-root .workbench-completions .pr-comp-item.is-active {
+	background: var(--td-primary-soft);
+	border-color: var(--td-primary-border);
+}
+
+.pr-root .workbench-completions .pr-comp-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
 	min-width: 0;
+}
+
+.pr-root .workbench-completions .pr-comp-label {
+	font-family: var(--td-font-mono);
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--td-text);
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
 
-.pr-root .workbench-completions {
-	max-height: 12rem;
-	overflow: auto;
+.pr-root .workbench-completions .pr-comp-group {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 999px;
+	background: var(--td-surface-muted);
 	border: 1px solid var(--td-border);
-	background: var(--td-surface);
-	border-radius: 0.45rem;
+	color: var(--td-muted);
+	font-size: 10px;
+	font-weight: 600;
+}
+
+.pr-root .workbench-completions .pr-comp-desc {
+	font-size: 11px;
+	color: var(--td-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .pr-root .workbench-completions:empty,
+.pr-root .workbench-completions[hidden],
 .pr-root #pr-workbench-queue:empty {
 	display: none;
 }

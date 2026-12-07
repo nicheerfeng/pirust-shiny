@@ -54,6 +54,9 @@
 	--bs-link-hover-color-rgb: 94, 123, 151;
 
 	--td-cyan: #0891b2;
+	--td-sky-ink: #0369a1;
+	--td-sky-soft: rgba(14, 165, 233, 0.14);
+	--td-sky-border: rgba(14, 165, 233, 0.32);
 	--td-emerald: #059669;
 	--td-emerald-soft: rgba(5, 150, 105, 0.11);
 	--td-amber-ink: #b45309;
@@ -66,8 +69,10 @@
 	--td-code-panel-bg: #0f172a;
 	--td-code-panel-ink: #e2e8f0;
 
+	--td-modal-backdrop: rgba(15, 23, 42, 0.36);
 	--td-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
 	--td-shadow-md: 0 8px 20px rgba(15, 23, 42, 0.06);
+	--td-shadow-lg: 0 18px 42px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.06);
 	--td-sidebar-shadow: 2px 0 12px rgba(0, 0, 0, 0.04);
 
 	/* 画布与节点专用语义变量（供 SVG / D3 / Drawflow 通过 TradeTheme 读取） */

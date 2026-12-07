@@ -29,9 +29,10 @@
 /* ── 输入区：单一卡片，控件放底栏 ───────────────────────────────── */
 .pr-root .chat-compose-shell {
 	display: block;
-	width: 80%;
+	width: 100%;
+	max-width: min(840px, 100%);
 	margin: 0 auto;
-	padding: 6px 0 16px;
+	padding: 6px 22px 16px;
 }
 
 .pr-root .chat-compose-shell .bslib-input-submit-textarea {
@@ -43,11 +44,50 @@
 }
 
 .pr-root .chat-compose-card {
+	position: relative;
 	border: 1px solid var(--td-border);
 	border-radius: 12px;
 	background: var(--td-surface-muted);
 	padding: 10px 12px 8px;
 	transition: background 120ms ease, border-color 120ms ease;
+}
+
+.pr-root .nb-compose-editor-wrap {
+	position: relative;
+	width: 100%;
+}
+
+.pr-root .nb-compose-highlight-mirror {
+	position: absolute;
+	inset: 0;
+	z-index: 0;
+	overflow: hidden;
+	pointer-events: none;
+	box-sizing: border-box;
+	padding: 2px 2px 4px;
+	border: 0;
+	font-family: inherit;
+	font-size: 13.5px;
+	line-height: 1.6;
+	letter-spacing: normal;
+	word-spacing: normal;
+	white-space: pre-wrap;
+	overflow-wrap: break-word;
+	word-break: break-word;
+	color: transparent;
+}
+
+.pr-root .nb-compose-editor-wrap textarea.form-control {
+	position: relative;
+	z-index: 1;
+	background: transparent !important;
+}
+
+.pr-root .nb-skill-hl {
+	background: var(--td-sky-soft);
+	color: transparent;
+	border-radius: 4px;
+	box-shadow: 0 0 0 1px var(--td-sky-border);
 }
 
 .pr-root .chat-compose-card:focus-within {
@@ -200,6 +240,34 @@
 }
 
 /* 圆形发送按钮 */
+.pr-root .nb-send-btn.is-stop {
+	border: 1px solid var(--td-border);
+	border-radius: 6px !important;
+	background: white;
+}
+
+.pr-root .nb-send-btn.is-stop .pr-ic {
+	width: 12px;
+	height: 12px;
+	background: white;
+	border: 1.5px solid var(--td-muted);
+	border-radius: 2px;
+}
+
+.pr-root .nb-send-btn.is-stop .pr-ic svg {
+	display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.pr-root .nb-send-btn.is-stop .pr-ic {
+		animation: pr-running-breathe 1.8s ease-in-out infinite;
+	}
+}
+
+@keyframes pr-running-breathe {
+	50% { opacity: 0.55; transform: scale(0.88); }
+}
+
 .pr-root .nb-send-btn {
 	width: 32px !important;
 	height: 32px !important;
@@ -491,25 +559,204 @@
 	object-fit: contain;
 }
 
-.pr-root .pr-lightbox-close {
+/* ── 统一现代弹层关闭按钮与弹窗卡片框架（对标 Codev Dialog） ────────────── */
+.pr-root .pr-dialog-close {
 	flex: none;
-	width: 24px;
-	height: 24px;
+	width: 28px;
+	height: 28px;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	border-radius: 6px;
+	border-radius: 8px;
 	border: 1px solid transparent;
-	background: transparent;
+	background: var(--td-surface-muted);
 	color: var(--td-muted);
 	font-size: 12px;
 	cursor: pointer;
+	transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-.pr-root .pr-lightbox-close:hover {
+.pr-root .pr-dialog-close:hover {
 	background: var(--td-surface-hover);
 	border-color: var(--td-border);
 	color: var(--td-text);
+}
+
+.pr-root .pr-dialog-close:focus-visible {
+	outline: none;
+	box-shadow: 0 0 0 3px var(--td-primary-glow);
+}
+
+.pr-root .pr-modal-backdrop {
+	position: absolute;
+	inset: 0;
+}
+
+.pr-root .pr-modal-card {
+	position: relative;
+	z-index: 1;
+	display: flex;
+	flex-direction: column;
+	background: var(--td-surface);
+	border: 1px solid var(--td-border);
+	border-radius: 16px;
+	box-shadow: var(--td-shadow-lg);
+	overflow: hidden;
+	color: var(--td-text);
+}
+
+.pr-root .pr-dialog-head {
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 13px 18px;
+	border-bottom: 1px solid var(--td-border);
+}
+
+.pr-root .pr-dialog-title-wrap {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.pr-root .pr-dialog-title {
+	font-size: 15px;
+	font-weight: 650;
+	color: var(--td-text);
+}
+
+.pr-root .wbtn-danger-solid {
+	background: var(--td-rose-ink);
+	color: var(--td-on-primary);
+	font-weight: 600;
+}
+
+.pr-root .wbtn-danger-solid:hover {
+	filter: brightness(0.92);
+}
+
+/* 会话分支现代弹层 */
+.pr-root .branch-sheet {
+	width: min(680px, calc(100vw - 48px));
+	max-height: min(76vh, 640px);
+}
+
+.pr-root .branch-sheet-body {
+	flex: 1;
+	min-height: 0;
+	overflow: auto;
+	padding: 14px 18px 18px;
+}
+
+.pr-root .branch-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.pr-root .branch-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	margin-inline-start: calc(var(--branch-indent, 0) * 14px);
+	padding: 8px 10px;
+	border: 1px solid var(--td-border);
+	border-radius: 10px;
+	background: var(--td-surface-muted);
+}
+
+.pr-root .branch-row-main {
+	min-width: 0;
+	flex: 1;
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.pr-root .branch-role {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 999px;
+	font-size: 10.5px;
+	font-weight: 600;
+	background: var(--td-surface);
+	border: 1px solid var(--td-border);
+	color: var(--td-text-soft);
+}
+
+.pr-root .branch-role.is-user {
+	background: var(--td-primary-soft);
+	border-color: var(--td-primary-border);
+	color: var(--td-primary-ink);
+}
+
+.pr-root .branch-badge.is-leaf {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 999px;
+	font-size: 10px;
+	font-weight: 600;
+	background: var(--td-emerald-soft);
+	color: var(--td-emerald);
+}
+
+.pr-root .branch-row-text {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 12.5px;
+	color: var(--td-text);
+}
+
+.pr-root .branch-row-actions {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+}
+
+.pr-root .branch-act-btn {
+	height: 25px;
+	padding: 0 9px;
+	font-size: 11.5px;
+}
+
+.pr-root .branch-empty {
+	padding: 28px 12px;
+	text-align: center;
+	color: var(--td-muted);
+	font-size: 13px;
+}
+
+/* 删除等二次确认现代弹层 */
+.pr-root .pr-confirm-sheet {
+	width: min(420px, calc(100vw - 40px));
+}
+
+.pr-root .pr-confirm-body {
+	padding: 14px 18px;
+}
+
+.pr-root .pr-confirm-desc {
+	margin: 0;
+	font-size: 13px;
+	line-height: 1.55;
+	color: var(--td-text-soft);
+}
+
+.pr-root .pr-confirm-foot {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 8px;
+	padding: 10px 18px 14px;
+	border-top: 1px solid var(--td-border);
+	background: var(--td-surface-muted);
 }
 
 .pr-root .pr-img-context-menu {
@@ -517,11 +764,11 @@
 	min-width: 144px;
 }
 
-/* ── 线程行：右侧悬浮图标 ──────────────────────────────────────── */
+/* ── 线程行：标题占满，操作收敛至右键菜单与双击重命名 ──────────────────── */
 .pr-root .thread-row {
-	grid-template-columns: minmax(0, 1fr) auto auto;
+	grid-template-columns: minmax(0, 1fr) auto;
 	gap: 4px;
-	padding: 5px 6px 5px 8px;
+	padding: 5px 8px;
 }
 
 .pr-root .thread-row.is-child {
@@ -533,44 +780,33 @@
 	border: 0;
 }
 
-.pr-root .thread-row-actions {
-	display: inline-flex;
-	align-items: center;
-	gap: 2px;
-	opacity: 0;
-	transition: opacity 120ms ease;
-}
-
-.pr-root .thread-row:hover .thread-row-actions,
-.pr-root .thread-row.active .thread-row-actions,
-.pr-root .thread-row:focus-within .thread-row-actions {
-	opacity: 1;
-}
-
-.pr-root .thread-row-action {
-	width: 22px;
-	height: 22px;
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	border: 0;
+.pr-root .thread-main:focus-visible {
+	outline: none;
 	border-radius: 5px;
-	background: transparent;
-	color: var(--td-muted);
-	font-size: 12px;
-	padding: 0;
-	cursor: pointer;
+	box-shadow: 0 0 0 2px var(--td-primary-glow);
 }
 
-.pr-root .thread-row-action:hover {
-	background: var(--td-surface-hover);
-	color: var(--td-text);
+.pr-root .pr-thread-context-menu {
+	z-index: 2650;
+	min-width: 190px;
+	border-radius: 12px;
+	padding: 5px;
 }
 
-.pr-root .thread-row-action-archive:hover,
-.pr-root .thread-row-action-delete:hover {
+.pr-root .pr-ctx-sep {
+	height: 1px;
+	margin: 3px 6px;
+	background: var(--td-border);
+}
+
+.pr-root .pr-ft-ctx-item.is-danger:hover:not(:disabled) {
 	background: var(--td-rose-soft);
 	color: var(--td-rose-ink);
+}
+
+.pr-root .pr-ft-ctx-item:disabled {
+	opacity: 0.42;
+	cursor: not-allowed;
 }
 
 /* 原位重命名输入框 */
@@ -603,29 +839,7 @@
 	object-fit: contain;
 }
 
-/* ── 设置弹窗 ──────────────────────────────────────────────────── */
-.pr-root .settings-panel .pr-modal-dialog {
-	width: min(520px, calc(100vw - 48px));
-	max-height: min(84vh, 760px);
-	overflow: auto;
-}
-
-.pr-root .settings-panel .pr-modal-dialog .form-group {
-	margin-bottom: 8px;
-}
-
-.pr-root .settings-panel .pr-modal-dialog .control-label {
-	font-size: 12px;
-	font-weight: 600;
-	color: var(--td-text-soft);
-	margin-bottom: 2px;
-}
-
-.pr-root .settings-panel .pr-modal-dialog hr {
-	margin: 10px 0;
-	border-top: 1px solid var(--td-border);
-}
-
+/* ── 设置状态 ──────────────────────────────────────────────────── */
 .pr-root .settings-status {
 	align-self: center;
 	margin-left: 6px;
@@ -1134,6 +1348,8 @@
 
 /* ── 目录选择面板 ─────────────────────────────────────────────────────── */
 .pr-root .picker-panel .picker-sheet {
+	position: relative;
+	z-index: 1;
 	width: min(680px, 92vw);
 	max-height: 78vh;
 	display: flex;
@@ -1142,8 +1358,8 @@
 	padding: 16px 18px 14px;
 	background: var(--td-surface);
 	border: 1px solid var(--td-border);
-	border-radius: 14px;
-	box-shadow: var(--td-shadow-md);
+	border-radius: 16px;
+	box-shadow: var(--td-shadow-lg);
 }
 
 .pr-root .picker-head {
@@ -1339,23 +1555,39 @@ body #shiny-notification-panel .shiny-notification-error.shiny-notification-erro
 
 body #shiny-notification-panel .shiny-notification .shiny-notification-close {
 	position: absolute;
-	top: 4px;
-	right: 4px;
-	width: 20px;
-	height: 20px;
+	top: 5px;
+	right: 5px;
+	width: 22px;
+	height: 22px;
 	padding: 0;
-	font-size: 13px;
+	font-size: 0;
 	line-height: 1;
-	font-weight: 400;
-	color: var(--td-muted);
-	border-radius: 5px;
-	transition: background 120ms ease, color 120ms ease;
+	color: transparent;
+	border: 0;
+	background: transparent;
+	border-radius: 7px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	transition: background 120ms ease;
+}
+
+body #shiny-notification-panel .shiny-notification .shiny-notification-close::before {
+	content: "";
+	width: 12px;
+	height: 12px;
+	background-color: var(--td-muted);
+	-webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='currentColor' d='M2.146 2.854a.5.5 0 1 1 .708-.708L8 7.293l5.146-5.147a.5.5 0 0 1 .708.708L8.707 8l5.147 5.146a.5.5 0 0 1-.708.708L8 8.707l-5.146 5.147a.5.5 0 0 1-.708-.708L7.293 8z'/%3E%3C/svg%3E") center / contain no-repeat;
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='currentColor' d='M2.146 2.854a.5.5 0 1 1 .708-.708L8 7.293l5.146-5.147a.5.5 0 0 1 .708.708L8.707 8l5.147 5.146a.5.5 0 0 1-.708.708L8 8.707l-5.146 5.147a.5.5 0 0 1-.708-.708L7.293 8z'/%3E%3C/svg%3E") center / contain no-repeat;
+	transition: background-color 120ms ease;
 }
 
 body #shiny-notification-panel .shiny-notification .shiny-notification-close:hover {
 	background: var(--td-surface-hover);
-	color: var(--td-text);
-	font-weight: 500;
+}
+
+body #shiny-notification-panel .shiny-notification .shiny-notification-close:hover::before {
+	background-color: var(--td-text);
 }
 
 body #shiny-notification-panel .shiny-notification-content,

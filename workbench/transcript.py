@@ -34,6 +34,7 @@ _HTML_FENCE_RE = re.compile(r"(?is)^\s*```(?:html)?\s*\n(?P<body>[\s\S]*?)\n```\
 _CODE_FENCE_RE = re.compile(
     r"(?is)```(?P<lang>[A-Za-z0-9_+-]*)\s*\n(?P<body>[\s\S]*?)\n```"
 )
+_SKILL_MENTION_RE = re.compile(r"\[\$([A-Za-z0-9_.-]+)\]\(([^)\r\n]+)\)")
 _CODE_LANG_ALIASES = {
     **dict.fromkeys(("text", "txt", "plain", "plaintext"), "Text"),
     **dict.fromkeys(("powershell", "ps1", "pwsh"), "PowerShell"),
@@ -298,8 +299,33 @@ def normalize_messages(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return entries
 
 
+def _render_skill_pill(name: str, path: str) -> str:
+    safe_name = html.escape(name)
+    safe_path = html.escape(path, quote=True)
+    return (
+        f'<button type="button" class="nb-skill-pill" '
+        f'data-skill-path="{safe_path}" title="查看技能文档：{safe_path}">'
+        f'{icon_svg_html("lightning-charge")}<span>${safe_name}</span>'
+        "</button>"
+    )
+
+
+def _collapse_skill_text(text: object) -> str:
+    return _SKILL_MENTION_RE.sub(lambda m: f"${m.group(1)}", str(text or ""))
+
+
 def _escape_text(text: object) -> str:
-    return html.escape(str(text or "")).replace("\n", "<br>")
+    raw = str(text or "")
+    parts: list[str] = []
+    pos = 0
+    for m in _SKILL_MENTION_RE.finditer(raw):
+        if m.start() > pos:
+            parts.append(html.escape(raw[pos : m.start()]).replace("\n", "<br>"))
+        parts.append(_render_skill_pill(m.group(1), m.group(2).strip()))
+        pos = m.end()
+    if pos < len(raw):
+        parts.append(html.escape(raw[pos:]).replace("\n", "<br>"))
+    return "".join(parts)
 
 
 def _render_markdown_code_blocks(text: str) -> str:
@@ -788,22 +814,21 @@ def _render_user_attachments(
     return images_html, files_html
 
 
-def _render_chat(entry: dict[str, Any]) -> str:
+def _render_chat(entry: dict[str, Any], *, is_last_user: bool = False) -> str:
     # 功能：渲染单条用户或助手交付消息；用户图片置于气泡上方、纯图不生成空文本气泡。
     role = str(entry.get("role") or "assistant")
     phase = str(entry.get("phase") or "")
     label = "User" if role == "user" else "Assistant"
     timestamp = _format_timestamp(entry.get("timestamp") or "")
-    timestamp_html = (
-        f'<span class="nb-msg-ts">{html.escape(timestamp)}</span>' if timestamp else ""
-    )
+    short_ts = timestamp[11:16] if len(timestamp) >= 16 else timestamp
+    entry_id = str(entry.get("entry_id") or "")
     data_attrs = ""
-    if entry.get("entry_id"):
-        data_attrs += (
-            f' data-entry-id="{html.escape(str(entry["entry_id"]), quote=True)}"'
-        )
+    if entry_id:
+        data_attrs += f' data-entry-id="{html.escape(entry_id, quote=True)}"'
     if entry.get("turn_id") not in (None, ""):
         data_attrs += f' data-turn-id="{html.escape(str(entry.get("turn_id")))}"'
+    if role == "user" and is_last_user:
+        data_attrs += ' data-is-last-user="1"'
     content = str(entry.get("content") or "")
 
     attachments = entry.get("attachments")
@@ -828,22 +853,55 @@ def _render_chat(entry: dict[str, Any]) -> str:
             f'<div class="nb-msg-body">{_render_markdown_code_blocks(content)}</div>'
         )
 
-    copy_button = ""
-    if content.strip() and (role == "user" or phase == "final_answer"):
-        copy_button = (
-            '<button class="nb-msg-copy" type="button" title="Copy" aria-label="Copy message" '
-            f'data-chat-copy="{html.escape(content, quote=True)}">'
-            f"{icon_svg_html('copy')}"
+    action_items: list[str] = []
+    if short_ts and (role == "user" or phase == "final_answer"):
+        action_items.append(
+            f'<span class="nb-msg-act-ts" title="{html.escape(timestamp, quote=True)}">{html.escape(short_ts)}</span>'
+        )
+    copy_payload = _collapse_skill_text(content) if role == "user" else content
+    if copy_payload.strip() and (role == "user" or phase == "final_answer"):
+        action_items.append(
+            '<button class="nb-msg-act-btn nb-msg-copy" type="button" title="复制" aria-label="复制消息" '
+            f'data-chat-copy="{html.escape(copy_payload, quote=True)}">'
+            f'<span class="nb-act-ic-default">{icon_svg_html("copy")}</span>'
+            f'<span class="nb-act-ic-done">{icon_svg_html("check2")}</span>'
             "</button>"
         )
+    if role == "user" and is_last_user:
+        action_items.append(
+            '<button class="nb-msg-act-btn nb-msg-rollback" type="button" '
+            'title="撤回最后一条消息并放入输入框修改" aria-label="撤回编辑" '
+            f'data-chat-rollback="1" data-entry-id="{html.escape(entry_id, quote=True)}">'
+            f"{icon_svg_html('arrow-return-left')}"
+            "</button>"
+        )
+    if entry_id and (role == "user" or phase == "final_answer"):
+        action_items.append(
+            '<button class="nb-msg-act-btn nb-msg-fork" type="button" '
+            'title="从这条消息分叉新线程" aria-label="从此消息分叉" '
+            f'data-chat-fork="{html.escape(entry_id, quote=True)}" data-msg-role="{html.escape(role, quote=True)}">'
+            f"{icon_svg_html('git')}"
+            "</button>"
+        )
+
+    actions_html = (
+        f'<div class="nb-msg-actions">{"".join(action_items)}</div>'
+        if action_items
+        else ""
+    )
+    meta_html = (
+        f'<div class="nb-msg-meta"><span>{html.escape(label)}</span></div>'
+        if role != "user"
+        else ""
+    )
     extra_cls = " is-media-only" if (role == "user" and not content.strip()) else ""
     return (
         f'<article class="nb-msg nb-msg-{html.escape(role)}{extra_cls}"{data_attrs}>'
-        f'<div class="nb-msg-meta"><span>{html.escape(label)}</span>{timestamp_html}</div>'
+        f"{meta_html}"
         f"{images_html}"
         f"{body_block}"
         f"{files_html}"
-        f"{copy_button}"
+        f"{actions_html}"
         "</article>"
     )
 
@@ -911,7 +969,12 @@ def _collect_turn_raw_steps(
     return raw_steps, cleaned_final
 
 
-def _render_turn(turn_id: str, entries: list[dict[str, Any]]) -> str:
+def _render_turn(
+    turn_id: str,
+    entries: list[dict[str, Any]],
+    *,
+    last_user_entry: dict[str, Any] | None = None,
+) -> str:
     # 功能：按单一回合渲染 User -> Process Timeline(含 Live Ticker) -> Final Answer -> 本轮写入。
     process_entries = [
         entry for entry in entries if str(entry.get("kind") or "chat") == "process"
@@ -942,7 +1005,10 @@ def _render_turn(turn_id: str, entries: list[dict[str, Any]]) -> str:
         ended_at=ended_at,
     )
 
-    body_parts: list[str] = [_render_chat(entry) for entry in user_entries]
+    body_parts: list[str] = [
+        _render_chat(entry, is_last_user=(entry is last_user_entry))
+        for entry in user_entries
+    ]
     if process_html:
         body_parts.append(process_html)
     if cleaned_final is not None and str(cleaned_final.get("content") or "").strip():
@@ -968,18 +1034,34 @@ def _render_turn(turn_id: str, entries: list[dict[str, Any]]) -> str:
     return f'<section class="nb-turn" data-turn-id="{html.escape(turn_id)}">{body}</section>'
 
 
-def entry_to_html(entry: dict[str, Any]) -> str:
+def entry_to_html(entry: dict[str, Any], *, is_last_user: bool = False) -> str:
     kind = str(entry.get("kind") or "chat")
     if kind == "process":
         return _render_process(entry)
-    return _render_chat(entry)
+    return _render_chat(entry, is_last_user=is_last_user)
 
 
 def entries_to_html(entries: list[dict[str, Any]]) -> str:
+    last_user_entry = next(
+        (
+            e
+            for e in reversed(entries)
+            if str(e.get("kind") or "chat") != "process"
+            and str(e.get("role") or "") == "user"
+        ),
+        None,
+    )
     if len(entries) <= 1:
         if entries and str(entries[0].get("turn_id") or ""):
-            return _render_turn(str(entries[0].get("turn_id") or ""), entries)
-        return "".join(entry_to_html(entry) for entry in entries)
+            return _render_turn(
+                str(entries[0].get("turn_id") or ""),
+                entries,
+                last_user_entry=last_user_entry,
+            )
+        return "".join(
+            entry_to_html(entry, is_last_user=(entry is last_user_entry))
+            for entry in entries
+        )
     blocks: list[tuple[str, Any]] = []
     grouped: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
@@ -994,9 +1076,17 @@ def entries_to_html(entries: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for kind, value in blocks:
         if kind == "turn":
-            parts.append(_render_turn(str(value), grouped.get(str(value), [])))
+            parts.append(
+                _render_turn(
+                    str(value),
+                    grouped.get(str(value), []),
+                    last_user_entry=last_user_entry,
+                )
+            )
         else:
-            parts.append(entry_to_html(value))
+            parts.append(
+                entry_to_html(value, is_last_user=(value is last_user_entry))
+            )
     return "".join(parts)
 
 

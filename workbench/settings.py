@@ -189,7 +189,6 @@ def register_settings(wb: Workbench) -> None:
             wb.project_cwd.set(entry["path"])
             wb.refresh_threads()
             wb.touch_sidebar()
-            ui.modal_remove(session=session)
             wb.settings_status.set(f"已添加项目：{entry['name']}")
         except (ValueError, OSError) as exc:
             wb.settings_status.set(f"添加失败：{exc}")
@@ -369,8 +368,10 @@ def register_settings(wb: Workbench) -> None:
     @output
     @render.ui
     def pr_project_picker() -> Any:
+        if not wb.picker_open.get():
+            return None
         return build_picker_panel(
-            open=bool(wb.picker_open.get()),
+            open=True,
             path=wb.picker_path.get(),
             parent=wb.picker_parent.get(),
             directories=wb.picker_dirs.get(),
@@ -428,9 +429,11 @@ def register_settings(wb: Workbench) -> None:
     @output
     @render.ui
     def pr_settings_panel() -> Any:
+        if not wb.settings_open.get():
+            return None
         wb.settings_revision.get()
         return build_settings(
-            open=bool(wb.settings_open.get()),
+            open=True,
             providers=providers(),
             runners=discover_runners(),
             runner_selected=runner_choice(),

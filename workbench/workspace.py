@@ -25,7 +25,9 @@ from .project_files import (
     tree_nodes,
     write_raw_text,
 )
+from .skills import list_skills, local_command_catalog
 from .state import Workbench
+from .ui import build_branch_panel
 
 _REFERENCE = re.compile(r"#\[([0-9a-f-]{36})\]")
 _MARKDOWN = MarkdownIt("commonmark", {"html": False}).disable("image")
@@ -550,43 +552,17 @@ def register(wb: Workbench) -> None:
         except failures as error:
             wb.notify(str(error))
             return
-        depth: dict[str, int] = {}
-        rows = []
-        for node in nodes:
-            depth[node["id"]] = min(5, depth.get(node["parent"], -1) + 1)
-            rows.append(
-                ui.div(
-                    ui.span(
-                        ("末端 · " if node["leaf"] else "") + node["text"],
-                        title=node["text"],
-                    ),
-                    event_button(
-                        "从这里继续",
-                        "pr_branch_continue",
-                        json.dumps([sid, node["id"], True]),
-                    ),
-                    event_button(
-                        "编辑这条消息",
-                        "pr_branch_continue",
-                        json.dumps([sid, node["id"], False]),
-                    )
-                    if node["role"] == "user"
-                    else None,
-                    style=f"margin-inline-start:{depth[node['id']] * 10}px",
-                    class_="branch-row",
-                )
-            )
-        ui.modal_show(
-            ui.modal(
-                ui.div(*rows, class_="branch-list pr-branch-list")
-                if rows
-                else ui.div("此会话暂无可分叉历史", class_="pr-branch-list"),
-                title="会话分支",
-                size="l",
-                easy_close=True,
-            ),
-            session=session,
-        )
+        wb.branch_panel.set({"sid": sid, "nodes": nodes})
+
+    @reactive.effect
+    @reactive.event(input.pr_branch_close)
+    def close_branches() -> None:
+        wb.branch_panel.set(None)
+
+    @output
+    @render.ui
+    def pr_branch_panel() -> Any:
+        return build_branch_panel(wb.branch_panel.get())
 
     @reactive.effect
     @reactive.event(input.pr_branch_continue)
@@ -601,7 +577,7 @@ def register(wb: Workbench) -> None:
                 data.fork, source, entry, through=through
             )
             wb.refresh_threads()
-            ui.modal_remove(session=session)
+            wb.branch_panel.set(None)
             await wb.activate(provider_sid(PROVIDER, branch.id))
             if draft:
                 await session.send_custom_message(
@@ -635,14 +611,79 @@ def register(wb: Workbench) -> None:
                     and prefix in row.title.casefold()
                 ][:12]
             elif token.startswith("/"):
+                cwd = str(wb.read(wb.project_cwd) or "")
                 service = wb.pool.get(wb.read(wb.active_sid))
-                commands = await service.commands() if service is not None else []
-                items = [
-                    {"label": "/" + command["name"], "value": "/" + command["name"]}
-                    for command in commands
-                    if isinstance(command.get("name"), str)
-                    and command["name"].casefold().startswith(prefix)
-                ][:12]
+                commands = (
+                    await service.commands()
+                    if service is not None
+                    else await asyncio.to_thread(local_command_catalog, cwd)
+                )
+                scored: list[tuple[int, dict[str, str]]] = []
+                for command in commands:
+                    name = str(command.get("name") or "").strip()
+                    if not name:
+                        continue
+                    skill_name = str(command.get("skillName") or "").strip()
+                    desc = str(command.get("description") or "").strip()
+                    source = str(command.get("source") or "command").strip()
+                    group = str(command.get("group") or "命令").strip()
+                    path = str(command.get("path") or "").strip()
+                    low_name = name.casefold()
+                    low_skill = skill_name.casefold()
+                    low_desc = desc.casefold()
+                    if not prefix or low_name.startswith(prefix) or (low_skill and low_skill.startswith(prefix)):
+                        rank = 0
+                    elif prefix in low_name or (low_skill and prefix in low_skill) or prefix in low_desc:
+                        rank = 1
+                    else:
+                        continue
+                    scored.append(
+                        (
+                            rank,
+                            {
+                                "label": f"/{name}",
+                                "value": f"/{name}",
+                                "description": desc,
+                                "group": group,
+                                "source": source,
+                                "skillName": skill_name,
+                                "path": path,
+                            },
+                        )
+                    )
+                scored.sort(key=lambda pair: (pair[0], pair[1]["label"].lower()))
+                items = [pair[1] for pair in scored[:24]]
+            elif token.startswith("$"):
+                cwd = str(wb.read(wb.project_cwd) or "")
+                skills = await asyncio.to_thread(list_skills, cwd)
+                scored_skills: list[tuple[int, dict[str, str]]] = []
+                for skill in skills:
+                    if not skill.enabled:
+                        continue
+                    low_name = skill.name.casefold()
+                    low_desc = skill.description.casefold()
+                    if not prefix or low_name.startswith(prefix):
+                        rank = 0
+                    elif prefix in low_name or prefix in low_desc:
+                        rank = 1
+                    else:
+                        continue
+                    scored_skills.append(
+                        (
+                            rank,
+                            {
+                                "label": f"${skill.name}",
+                                "value": f"${skill.name}",
+                                "description": skill.description or f"{skill.source_label}技能",
+                                "group": skill.source_label,
+                                "source": "skill",
+                                "skillName": skill.name,
+                                "path": skill.path,
+                            },
+                        )
+                    )
+                scored_skills.sort(key=lambda pair: (pair[0], pair[1]["label"].lower()))
+                items = [pair[1] for pair in scored_skills[:24]]
         except failures:
             items = []
         await session.send_custom_message(

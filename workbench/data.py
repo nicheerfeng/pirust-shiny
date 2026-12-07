@@ -696,6 +696,132 @@ def publish_fork(
     return branch
 
 
+def rollback_last_user_turn(thread: Thread, entry_id: str = "") -> dict[str, Any]:
+    """回撤当前分支最后一条用户消息及其之后的所有回合，并返回供输入框恢复的文本与附件。"""
+    source = file_for(thread)
+    if source is None:
+        raise ValueError("会话尚无原生存档，无法回撤")
+    with source.open("rb") as original:
+        if os.fstat(original.fileno()).st_size > 128 * 1024 * 1024:
+            raise ValueError("原生存档超过 128 MiB，无法回撤")
+        header_line = original.readline(65536)
+        header = _json_object(header_line)
+        if header is None:
+            raise ValueError("原生存档缺少会话头")
+        chain = list(active_chain(original, strict=True))
+        chain.reverse()
+        if not chain:
+            raise ValueError("当前分支没有可回撤的消息")
+
+        user_idx = -1
+        user_entry: dict | None = None
+        for idx in range(len(chain) - 1, -1, -1):
+            ident, offset, visible = chain[idx]
+            if not visible:
+                continue
+            original.seek(offset)
+            entry = _json_object(original.readline(MAX_FRAME + 1))
+            message = (entry or {}).get("message")
+            if (
+                entry is not None
+                and entry.get("type") == "message"
+                and isinstance(message, dict)
+                and message.get("role") == "user"
+            ):
+                user_idx = idx
+                user_entry = entry
+                break
+
+        if user_idx < 0 or user_entry is None:
+            raise ValueError("没有找到可回撤的用户消息")
+        target_id = str(user_entry.get("id") or "")
+        if entry_id and target_id and entry_id != target_id:
+            raise ValueError("仅支持回撤当前分支的最后一条用户消息")
+
+        message = user_entry["message"]
+        raw_text, _, _ = message_blocks(message)
+        draft_text, ref_files = _split_upload_refs(raw_text)
+
+        images: list[dict[str, str]] = []
+        content = message.get("content")
+        if isinstance(content, list):
+            img_idx = 0
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "image":
+                    img_idx += 1
+                    b64 = str(block.get("data") or "").strip()
+                    mime = str(block.get("mimeType") or "image/png").strip() or "image/png"
+                    if b64:
+                        images.append(
+                            {"name": f"图片 {img_idx}", "mime": mime, "data": b64}
+                        )
+
+        kept_lines: list[bytes] = [header_line.rstrip(b"\r\n") + b"\n"]
+        for _, offset, _ in chain[:user_idx]:
+            original.seek(offset)
+            kept_lines.append(original.readline(MAX_FRAME + 1).rstrip(b"\r\n") + b"\n")
+
+    temporary = source.with_name(f".{source.name}.{uuid4().hex}.rollback.tmp")
+    with temporary.open("xb") as output:
+        output.writelines(kept_lines)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, source)
+    update(thread.id)
+
+    return {
+        "entry_id": target_id,
+        "text": draft_text,
+        "files": ref_files,
+        "images": images,
+        "remaining_entries": user_idx,
+    }
+
+
+def sync_entry_ids(thread: Thread, cache_entries: list[dict[str, Any]]) -> bool:
+    """用磁盘 JSONL 尾部的真实 entry_id 补齐内存缓存中缺失 ID 的实时消息。"""
+    if not cache_entries:
+        return False
+    path = file_for_safe(thread)
+    if path is None:
+        return False
+    disk_users: list[str] = []
+    disk_assistants: list[str] = []
+    for entry in active_entries(path):
+        ident = str(entry.get("id") or "")
+        msg = entry.get("message")
+        if not ident or not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        if role == "user":
+            disk_users.append(ident)
+        elif role == "assistant":
+            _, _, tools = message_blocks(msg)
+            if not tools:
+                disk_assistants.append(ident)
+
+    changed = False
+    u_i = 0
+    a_i = 0
+    for item in cache_entries:
+        if item.get("kind") != "chat":
+            continue
+        role = item.get("role")
+        if role == "user":
+            if u_i < len(disk_users):
+                if not item.get("entry_id"):
+                    item["entry_id"] = disk_users[u_i]
+                    changed = True
+                u_i += 1
+        elif role == "assistant" and item.get("phase") == "final_answer":
+            if a_i < len(disk_assistants):
+                if not item.get("entry_id"):
+                    item["entry_id"] = disk_assistants[a_i]
+                    changed = True
+                a_i += 1
+    return changed
+
+
 # ── 附件 ──────────────────────────────────────────────────────────────────────
 
 IMAGE_TYPES = {

@@ -8,6 +8,89 @@
 	let pending = null;
 	let timer;
 	let writing = false;
+	let composerSkillBindings = {};
+	let knownSkills = {};
+	let compItems = [];
+	let compActiveIdx = 0;
+	let mirrorResizeObs = null;
+
+	function resolveSkillPath(name) {
+		if (!name) return "";
+		if (composerSkillBindings[name]) return composerSkillBindings[name];
+		if (knownSkills[name]) return knownSkills[name];
+		const low = name.toLowerCase();
+		for (const [k, v] of Object.entries(composerSkillBindings)) {
+			if (k.toLowerCase() === low) return v;
+		}
+		for (const [k, v] of Object.entries(knownSkills)) {
+			if (k.toLowerCase() === low) return v;
+		}
+		return "";
+	}
+
+	function ensureHighlightMirror() {
+		const input = field();
+		if (!input) return null;
+		const parent = input.parentElement;
+		if (!parent) return null;
+		if (!parent.classList.contains("nb-compose-editor-wrap")) {
+			parent.classList.add("nb-compose-editor-wrap");
+			const mirror = document.createElement("div");
+			mirror.className = "nb-compose-highlight-mirror";
+			mirror.setAttribute("aria-hidden", "true");
+			parent.insertBefore(mirror, input);
+			input.addEventListener("scroll", () => {
+				mirror.scrollTop = input.scrollTop;
+				mirror.scrollLeft = input.scrollLeft;
+			});
+			if (typeof ResizeObserver === "function") {
+				mirrorResizeObs?.disconnect();
+				mirrorResizeObs = new ResizeObserver(() => {
+					mirror.style.height = `${input.clientHeight}px`;
+					mirror.scrollTop = input.scrollTop;
+				});
+				mirrorResizeObs.observe(input);
+			}
+			return mirror;
+		}
+		return parent.querySelector(".nb-compose-highlight-mirror");
+	}
+
+	function syncComposerHighlight() {
+		const input = field();
+		const mirror = ensureHighlightMirror();
+		if (!input || !mirror) return;
+		const text = input.value || "";
+		const parts = [];
+		const re = /(^|[^A-Za-z0-9_$\[/])(\$([A-Za-z0-9_.-]+))(?![A-Za-z0-9_.:-])/g;
+		let lastIndex = 0;
+		let match;
+		while ((match = re.exec(text)) !== null) {
+			const prefixChar = match[1] || "";
+			const fullToken = match[2];
+			const skillName = match[3];
+			const tokenStart = match.index + prefixChar.length;
+			if (!resolveSkillPath(skillName)) continue;
+			if (tokenStart > lastIndex) {
+				parts.push(document.createTextNode(text.slice(lastIndex, tokenStart)));
+			}
+			const mark = document.createElement("mark");
+			mark.className = "nb-skill-hl";
+			mark.textContent = fullToken;
+			parts.push(mark);
+			lastIndex = tokenStart + fullToken.length;
+		}
+		if (lastIndex < text.length) {
+			parts.push(document.createTextNode(text.slice(lastIndex)));
+		}
+		if (!text || text.endsWith("\n")) {
+			parts.push(document.createTextNode("\u200b"));
+		}
+		mirror.replaceChildren(...parts);
+		mirror.style.height = `${input.clientHeight}px`;
+		mirror.scrollTop = input.scrollTop;
+		mirror.scrollLeft = input.scrollLeft;
+	}
 
 	function save(draftKey, text) {
 		if (!draftKey) return;
@@ -38,6 +121,8 @@
 	function close() {
 		clearTimeout(timer);
 		current = null;
+		compItems = [];
+		compActiveIdx = 0;
 		panel()?.setAttribute("hidden", "");
 	}
 	function insert(text, replace = false) {
@@ -108,11 +193,15 @@
 		pending = { id, key, text, sentAt: Date.now() };
 		window.Shiny?.setInputValue(
 			"pr_chat_submit",
-			{ text, sequence: id },
+			{ text, sequence: id, bindings: { ...composerSkillBindings } },
 			{ priority: "event" },
 		);
 	}
-	window.PiRustAgent = { ...(window.PiRustAgent || {}), submitDraft: submit };
+	window.PiRustAgent = {
+		...(window.PiRustAgent || {}),
+		submitDraft: submit,
+		syncComposerHighlight,
+	};
 
 	let quoteTimer;
 
@@ -624,8 +713,10 @@
 			if (key !== message.key) {
 				save(key, field()?.value || "");
 				key = message.key;
+				composerSkillBindings = {};
 				setText(restore(key));
 				close();
+				syncComposerHighlight();
 			}
 			const status = document.getElementById("pr-workbench-queue");
 			if (status) {
@@ -667,14 +758,54 @@
 		});
 		shiny.addCustomMessageHandler("pr_submitted", (message) => {
 			if (message.sequence !== pending?.id) return;
+			composerSkillBindings = {};
 			if (key === pending.key && field()?.value === pending.text) setText("");
 			if (key !== pending.key && restore(pending.key) === pending.text)
 				save(pending.key, "");
 			pending = null;
+			syncComposerHighlight();
 		});
-		shiny.addCustomMessageHandler("pr_insert", (message) =>
-			insert(message.text, message.replace),
-		);
+		shiny.addCustomMessageHandler("pr_insert", (message) => {
+			insert(message.text, message.replace);
+			syncComposerHighlight();
+		});
+		shiny.addCustomMessageHandler("pr_skill_catalog", (message) => {
+			const nextKnown = {};
+			for (const item of message.items || []) {
+				if (item && item.enabled && item.name && item.path) {
+					nextKnown[item.name] = item.path;
+				}
+			}
+			knownSkills = nextKnown;
+			syncComposerHighlight();
+		});
+		shiny.addCustomMessageHandler("pr_composer_restore", (message) => {
+			const nextBindings =
+				message && typeof message.skills === "object" && message.skills
+					? { ...message.skills }
+					: {};
+			composerSkillBindings = nextBindings;
+			const nextText = String(message?.text || "");
+			setText(nextText, nextText.length);
+			syncComposerHighlight();
+			window.PiRustAgent?.syncComposeUi?.();
+			field()?.focus();
+		});
+		shiny.addCustomMessageHandler("pr_composer_insert_skill", (message) => {
+			const name = String(message?.name || "").trim();
+			const path = String(message?.path || "").trim();
+			if (!name) return;
+			if (path) composerSkillBindings[name] = path;
+			const input = field();
+			if (!input) return;
+			const pos = input.selectionStart ?? input.value.length;
+			const before = input.value.slice(0, pos);
+			const prefixSpace = before && !/\s$/.test(before) ? " " : "";
+			insert(`${prefixSpace}$${name} `, false);
+			syncComposerHighlight();
+			window.PiRustAgent?.syncComposeUi?.();
+			input.focus();
+		});
 		shiny.addCustomMessageHandler("pr_jump", (message) => {
 			requestAnimationFrame(() =>
 				requestAnimationFrame(() => {
@@ -692,36 +823,86 @@
 				}),
 			);
 		});
+		function chooseCompletion(item) {
+			const input = field();
+			if (!input || !current || !item) return;
+			input.setSelectionRange(current.start, current.end);
+			if (item.source === "skill" && item.skillName) {
+				if (item.path) composerSkillBindings[item.skillName] = item.path;
+				insert(`$${item.skillName} `);
+			} else {
+				const rawVal = String(item.value || item.label || "");
+				insert(rawVal + (rawVal.endsWith("/") ? "" : " "));
+			}
+			syncComposerHighlight();
+		}
+
+		function setActiveCompIndex(nextIdx) {
+			const host = panel();
+			if (!host || !compItems.length) return;
+			const len = compItems.length;
+			compActiveIdx = ((nextIdx % len) + len) % len;
+			const buttons = host.querySelectorAll(".pr-comp-item");
+			buttons.forEach((btn, i) => {
+				const active = i === compActiveIdx;
+				btn.classList.toggle("is-active", active);
+				if (active) btn.scrollIntoView({ block: "nearest" });
+			});
+		}
+
 		shiny.addCustomMessageHandler("pr_completions", (message) => {
 			const host = panel();
 			if (!host || current?.id !== message.sequence) return;
 			host.replaceChildren();
-			for (const item of message.items || []) {
+			compItems = Array.isArray(message.items) ? message.items : [];
+			compActiveIdx = 0;
+			compItems.forEach((item, idx) => {
 				const button = document.createElement("button");
 				button.type = "button";
-				button.textContent = item.label;
+				button.className = "pr-comp-item" + (idx === 0 ? " is-active" : "");
+
+				const head = document.createElement("span");
+				head.className = "pr-comp-row";
+				const labelEl = document.createElement("span");
+				labelEl.className = "pr-comp-label";
+				labelEl.textContent = item.label || item.value || "";
+				head.append(labelEl);
+				if (item.group) {
+					const groupEl = document.createElement("span");
+					groupEl.className = "pr-comp-group";
+					groupEl.textContent = item.group;
+					head.append(groupEl);
+				}
+				button.append(head);
+
+				if (item.description) {
+					const descEl = document.createElement("span");
+					descEl.className = "pr-comp-desc";
+					descEl.textContent = item.description;
+					button.append(descEl);
+				}
+
+				button.addEventListener("mouseenter", () => setActiveCompIndex(idx));
 				button.addEventListener("mousedown", (event) => event.preventDefault());
-				button.addEventListener("click", () => {
-					const input = field();
-					if (!input || !current) return;
-					input.setSelectionRange(current.start, current.end);
-					insert(item.value + (item.value.endsWith("/") ? "" : " "));
-				});
+				button.addEventListener("click", () => chooseCompletion(item));
 				host.append(button);
-			}
+			});
 			host.hidden = !host.childElementCount;
 		});
 		document.addEventListener("input", (event) => {
 			const input = field();
-			if (event.target !== input || writing || !input) return;
+			if (event.target !== input || !input) return;
+			syncComposerHighlight();
+			if (writing) return;
 			save(key, input.value);
 			close();
 			const end = input.selectionStart;
-			const match = input.value.slice(0, end).match(/(?:^|\s)([@/#][^\s]*)$/u);
+			const match = input.value.slice(0, end).match(/(?:^|\s)([@/#$][^\s]*)$/u);
 			if (!match) return;
 			const token = match[1];
 			current = { id: ++sequence, start: end - token.length, end };
 			const id = current.id;
+			const delay = token[0] === "/" || token[0] === "$" ? 50 : 140;
 			timer = setTimeout(
 				() =>
 					shiny.setInputValue(
@@ -729,7 +910,7 @@
 						{ token, sequence: id },
 						{ priority: "event" },
 					),
-				180,
+				delay,
 			);
 		});
 		document.addEventListener("change", (event) => {
@@ -789,14 +970,27 @@
 					});
 				}
 				if (event.target !== field()) return;
-				if (event.key === "Escape") close();
-				if (!panel()?.hidden && event.key === "Tab") {
-					const first = panel()?.querySelector("button");
-					if (first) {
-						event.preventDefault();
-						first.click();
-					}
+				const host = panel();
+				const compOpen = !!(host && !host.hidden && compItems.length);
+				if (event.key === "Escape" && compOpen) {
+					event.preventDefault();
+					event.stopImmediatePropagation();
+					close();
+					return;
 				}
+				if (compOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+					event.preventDefault();
+					event.stopImmediatePropagation();
+					setActiveCompIndex(compActiveIdx + (event.key === "ArrowDown" ? 1 : -1));
+					return;
+				}
+				if (compOpen && ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab")) {
+					event.preventDefault();
+					event.stopImmediatePropagation();
+					chooseCompletion(compItems[compActiveIdx] || compItems[0]);
+					return;
+				}
+				if (event.key === "Escape") close();
 			},
 			true,
 		);
@@ -826,6 +1020,63 @@
 	// 侧栏「对话 / 文件树」切换、目录树点击与右键复制路径、分栏拖拽与在线保存。
 	function bindFileTreeWorkspace(shiny) {
 		const SPLIT_STORAGE_KEY = "pr.workbench.splitPct";
+		const layout = document.querySelector(".pr-shell");
+		const grip = document.getElementById("pr_side_grip");
+		if (layout && grip && !grip.dataset.bound) {
+			grip.dataset.bound = "1";
+			const storageKey = "pr.sidebar.layout";
+			let prefs = {};
+			try { prefs = JSON.parse(localStorage.getItem(storageKey)) || {}; } catch {}
+			const save = () => { try { localStorage.setItem(storageKey, JSON.stringify(prefs)); } catch {} };
+			layout.dataset.dock = prefs.side === "right" ? "right" : "left";
+			layout.dataset.folded = (prefs.folded ?? matchMedia("(max-width: 900px)").matches) ? "yes" : "no";
+			const width = value => {
+				prefs.width = Math.round(Math.max(180, Math.min(layout.clientWidth * 0.52, value)));
+				layout.style.setProperty("--sidebar-width", `${prefs.width}px`);
+			};
+			if (Number.isFinite(prefs.width)) width(prefs.width);
+			const settingsHost = document.getElementById("pr_settings_panel");
+			if (settingsHost) {
+				const syncPosition = () => {
+					const select = settingsHost.querySelector("#pr_sidebar_position");
+					if (select) select.value = layout.dataset.dock;
+				};
+				new MutationObserver(syncPosition).observe(settingsHost, { childList: true, subtree: true });
+				syncPosition();
+				settingsHost.addEventListener("change", event => {
+					if (event.target.id !== "pr_sidebar_position") return;
+					layout.dataset.dock = prefs.side = event.target.value;
+					save();
+				});
+			}
+			document.addEventListener("click", event => {
+				if (event.target.closest("#pr_side_show, #pr_side_hide")) {
+					prefs.folded = !!event.target.closest("#pr_side_hide");
+					layout.dataset.folded = prefs.folded ? "yes" : "no";
+					document.getElementById(prefs.folded ? "pr_side_show" : "pr_side_hide").focus();
+				} else return;
+				save();
+			});
+			let origin, initial;
+			const direction = () => layout.dataset.dock === "right" ? -1 : 1;
+			grip.addEventListener("pointerdown", event => {
+				if (event.button !== 0) return;
+				origin = event.clientX;
+				initial = layout.querySelector(".pr-sidebar").offsetWidth;
+				grip.setPointerCapture(event.pointerId);
+				event.preventDefault();
+			});
+			grip.addEventListener("pointermove", event => {
+				if (grip.hasPointerCapture(event.pointerId)) width(initial + direction() * (event.clientX - origin));
+			});
+			grip.addEventListener("lostpointercapture", save);
+			grip.addEventListener("keydown", event => {
+				if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+				event.preventDefault();
+				width(layout.querySelector(".pr-sidebar").offsetWidth + direction() * (event.key === "ArrowRight" ? 16 : -16));
+				save();
+			});
+		}
 		const clampSplit = (pct) => Math.min(72, Math.max(25, pct));
 
 		function applySavedSplit() {

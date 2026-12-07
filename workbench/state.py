@@ -38,8 +38,9 @@ from .config import (
     resolve_model,
 )
 from .data import get as get_thread
-from .data import read_thread_messages, update as update_thread
+from .data import read_thread_messages, sync_entry_ids, update as update_thread
 from .kernel import workspace_path
+from .skills import list_skills
 from .transcript import ChatRuntime, ThreadMeta
 
 
@@ -115,6 +116,11 @@ class Workbench:
         self.picker_dirs = reactive.value([])
         self.picker_drives = reactive.value([])
         self.picker_error = reactive.value("")
+        self.branch_panel = reactive.value(None)
+        self.skills_open = reactive.value(False)
+        self.skills_revision = reactive.value(0)
+        self.skills_filter = reactive.value("all")  # "all" | "global" | "project"
+        self.skill_doc = reactive.value(None)  # dict | None
         self.side_mode = reactive.value("chat")  # "chat" | "files"
         self.ft_revision = reactive.value(0)
         self.queued: dict[str, list[tuple[str, list[dict], str]]] = {}
@@ -177,6 +183,24 @@ class Workbench:
 
     def touch_file_tree(self) -> None:
         self.ft_revision.set(self.read(self.ft_revision) + 1)
+
+    def touch_skills(self) -> None:
+        self.skills_revision.set(self.read(self.skills_revision) + 1)
+
+    async def push_skill_catalog(self) -> None:
+        cwd = str(self.read(self.project_cwd) or "")
+        items = [
+            {
+                "name": item.name,
+                "path": item.path,
+                "description": item.description,
+                "source": item.source,
+                "sourceLabel": item.source_label,
+                "enabled": item.enabled,
+            }
+            for item in list_skills(cwd)
+        ]
+        await self.session.send_custom_message("pr_skill_catalog", {"items": items})
 
     # ── 会话列表 ──────────────────────────────────────────────────────────────
 
@@ -411,6 +435,8 @@ class Workbench:
             await self.push_renderer("switch", sid=sid)
         self.touch_sidebar()
         await self.push_compose_state()
+        with contextlib.suppress(RuntimeError, ValueError):
+            await self.push_skill_catalog()
 
     async def create_thread(self, target_cwd: str | None = None) -> str:
         sid = f"draft:{uuid.uuid4().hex[:10]}"
@@ -448,6 +474,8 @@ class Workbench:
         await self.push_renderer("hydrate", sid=sid, html_block="")
         await self.push_renderer("switch", sid=sid)
         await self.push_compose_state()
+        with contextlib.suppress(RuntimeError, ValueError):
+            await self.push_skill_catalog()
         self.touch_sidebar()
         return sid
 
@@ -506,6 +534,8 @@ class Workbench:
         self._launch_turn(sid, text, attachments, prompt if prompt is not None else text)
         self.touch_sidebar()
         await self.push_compose_state()
+        with contextlib.suppress(RuntimeError, ValueError):
+            await self.push_skill_catalog()
 
     # 原地启动回合；排队消息复用此入口，不切换用户当前会话。
     def _launch_turn(
@@ -692,6 +722,10 @@ class Workbench:
         previous = self.read(self.thread_list)
         if failure is None and not sid.startswith("draft:"):
             try:
+                row = await asyncio.to_thread(get_thread, native_thread_id(sid))
+                cached = self.runtime.message_cache.get(sid)
+                if cached:
+                    await asyncio.to_thread(sync_entry_ids, row, cached)
                 metas = await asyncio.to_thread(self._read_thread_lists)
             except (ValueError, OSError, RuntimeError, SQLiteError) as exc:
                 refresh_error = f"（会话列表更新失败：{exc}）"
@@ -743,6 +777,8 @@ class Workbench:
             await self.session.send_custom_message(
                 "pr_workspace_appearance", {**appearance()}
             )
+        with contextlib.suppress(RuntimeError, ValueError):
+            await self.push_skill_catalog()
         with contextlib.suppress(RuntimeError, ValueError):
             await self.push_compose_state()
         sid = self.read(self.active_sid)

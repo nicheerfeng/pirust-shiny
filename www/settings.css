@@ -5,11 +5,13 @@
 }
 
 .pr-root .settings-panel .settings-sheet {
+	position: relative;
+	z-index: 1;
 	width: min(1040px, calc(100vw - 48px));
 	border-radius: 16px;
 	overflow: hidden;
 	border: 1px solid var(--td-border);
-	box-shadow: var(--td-shadow-md);
+	box-shadow: var(--td-shadow-lg);
 }
 
 .pr-root .settings-sheet {

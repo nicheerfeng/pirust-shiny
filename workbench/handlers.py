@@ -6,24 +6,48 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import Any
+from uuid import uuid4
 
 from shiny import reactive, render, ui
 
 from .agent import native_thread_id, provider_sid
 from .config import remember
-from .data import export_json, export_markdown, search_messages, set_archived, store_uploads
+from .data import (
+    IMAGE_TYPES,
+    delete_thread,
+    export_json,
+    export_markdown,
+    read_thread_messages,
+    rollback_last_user_turn,
+    search_messages,
+    set_archived,
+    store_uploads,
+)
 from .data import fork as fork_thread_data
 from .data import get as get_thread
 from .data import update as update_thread
+from .icons import pr_icon
+from .kernel import ATTACHMENTS
+from .skills import (
+    expand_skill_mentions,
+    extract_skill_bindings,
+    list_skills,
+    read_skill_content,
+    toggle_skill,
+)
 from .state import Workbench
 from .transcript import ThreadMeta
 from .ui import (
     build_attachment_preview,
     build_chat_title,
     build_sidebar,
+    build_skill_doc_panel,
+    build_skills_panel,
 )
 from .workspace import expand_references
 
@@ -123,6 +147,24 @@ def register(wb: Workbench) -> None:
             await fork(wb, sid)
         elif action in {"export", "export_json"}:
             await export(wb, sid, as_json=action == "export_json")
+        elif action == "delete":
+            try:
+                if wb.runtime.is_generating(sid):
+                    wb.notify("请先停止当前运行中的任务再删除")
+                    return
+                row = get_thread(native_thread_id(sid))
+                wb.queued.pop(sid, None)
+                wb.runtime.drop_session(sid)
+                await asyncio.to_thread(delete_thread, row)
+                if wb.read(wb.active_sid) == sid:
+                    wb.active_sid.set("")
+                    wb.active_title.set("新会话")
+                    await wb.push_renderer("switch", placeholder_text="请选择会话")
+                wb.refresh_threads()
+                wb.notify("已移入回收站")
+            except (ValueError, OSError, RuntimeError) as exc:
+                wb.notify(f"删除失败：{exc}")
+            wb.touch_sidebar()
 
     async def export(target: Workbench, sid: str, *, as_json: bool = False) -> None:
         try:
@@ -201,6 +243,112 @@ def register(wb: Workbench) -> None:
     @reactive.event(input.pr_fork_thread)
     async def fork_thread() -> None:
         await fork(wb)
+
+    @reactive.effect
+    @reactive.event(input.pr_msg_fork)
+    async def fork_from_message() -> None:
+        payload = input.pr_msg_fork() or {}
+        if not isinstance(payload, dict):
+            return
+        entry_id = str(payload.get("entry_id") or "").strip()
+        sid = str(wb.read(wb.active_sid) or "")
+        if not sid or sid.startswith("draft:") or not entry_id:
+            wb.notify("请先打开一个有历史的会话")
+            return
+        if wb.runtime.is_generating(sid):
+            wb.notify("请在当前回合结束后分叉")
+            return
+        try:
+            source = await asyncio.to_thread(get_thread, native_thread_id(sid))
+            branch, _ = await asyncio.to_thread(
+                fork_thread_data, source, entry_id, through=True
+            )
+        except (ValueError, OSError) as exc:
+            wb.notify(f"分叉失败：{exc}")
+            return
+        wb.refresh_threads()
+        await wb.activate(provider_sid("pi-rust", branch.id))
+        wb.notify("已从该消息创建分叉")
+
+    @reactive.effect
+    @reactive.event(input.pr_turn_rollback)
+    async def rollback_user_turn() -> None:
+        req = input.pr_turn_rollback() or {}
+        entry_id = str(req.get("entry_id") or "").strip() if isinstance(req, dict) else ""
+        sid = str(wb.read(wb.active_sid) or "")
+        if not sid or sid.startswith("draft:"):
+            wb.notify("当前会话尚无已存档回合")
+            return
+        if wb.runtime.is_generating(sid):
+            wb.notify("请先停止当前生成的回合再回撤编辑")
+            return
+        try:
+            service = wb.pool.get(sid)
+            if service is not None:
+                await service.disconnect()
+                wb.pool.drop(sid)
+            row = await asyncio.to_thread(get_thread, native_thread_id(sid))
+            result = await asyncio.to_thread(rollback_last_user_turn, row, entry_id)
+            collapsed_text, skill_bindings = extract_skill_bindings(
+                str(result.get("text") or "")
+            )
+
+            restored_uploads: list[dict[str, Any]] = []
+            mime_to_ext = {mime: ext for ext, mime in IMAGE_TYPES.items()}
+            rollback_dir = ATTACHMENTS / "_rollback"
+            for img in result.get("images") or []:
+                if not isinstance(img, dict):
+                    continue
+                b64 = str(img.get("data") or "").strip()
+                mime = str(img.get("mime") or "image/png").split(";")[0].strip().lower()
+                ext = mime_to_ext.get(mime, ".png")
+                if not b64:
+                    continue
+                raw_bytes = base64.b64decode(b64)
+                rollback_dir.mkdir(parents=True, exist_ok=True)
+                target_img = rollback_dir / f"{uuid4().hex}{ext}"
+                target_img.write_bytes(raw_bytes)
+                name = str(img.get("name") or f"image{ext}")
+                if not Path(name).suffix:
+                    name = f"{name}{ext}"
+                restored_uploads.append(
+                    {"name": name, "type": mime, "datapath": str(target_img)}
+                )
+
+            for ref in result.get("files") or []:
+                if not isinstance(ref, dict):
+                    continue
+                fpath = Path(str(ref.get("path") or ""))
+                if not fpath.is_file():
+                    continue
+                restored_uploads.append(
+                    {
+                        "name": str(ref.get("name") or fpath.name),
+                        "type": "application/octet-stream",
+                        "datapath": str(fpath),
+                    }
+                )
+
+            active_uploads.set(restored_uploads)
+            if not restored_uploads:
+                await session.send_custom_message(
+                    "pr_clear_attachments", {"input_id": "pr_chat_attachments"}
+                )
+
+            updated_row = await asyncio.to_thread(get_thread, native_thread_id(sid))
+            messages = await asyncio.to_thread(read_thread_messages, updated_row)
+            html_block = wb.runtime.load_history(sid, messages)
+            await wb.push_renderer("hydrate", sid=sid, html_block=html_block)
+            wb.refresh_threads()
+            wb.touch_sidebar()
+            await wb.push_compose_state()
+            await session.send_custom_message(
+                "pr_composer_restore",
+                {"text": collapsed_text, "skills": skill_bindings},
+            )
+            wb.notify("已回撤最后一条消息到输入框")
+        except (ValueError, OSError, RuntimeError, SQLiteError) as exc:
+            wb.notify(f"回撤失败：{exc}")
 
     # ── 模型与思考等级 ────────────────────────────────────────────────────────
 
@@ -328,10 +476,54 @@ def register(wb: Workbench) -> None:
         if not isinstance(payload, dict):
             return
         text = str(payload.get("text") or "").strip()
+        bindings = payload.get("bindings") if isinstance(payload.get("bindings"), dict) else {}
         uploads = list(active_uploads.get() or [])
         if not text and not uploads:
             return
         sid = wb.read(wb.active_sid)
+
+        if not uploads and text == "/new":
+            await session.send_custom_message(
+                "pr_submitted", {"sequence": payload.get("sequence")}
+            )
+            try:
+                await wb.create_thread()
+            except (ValueError, OSError) as exc:
+                wb.notify(f"无法新建会话：{exc}")
+            return
+
+        if not uploads and text == "/fork":
+            await session.send_custom_message(
+                "pr_submitted", {"sequence": payload.get("sequence")}
+            )
+            await fork(wb, sid)
+            return
+
+        if not uploads and (text == "/compact" or text.startswith("/compact ")):
+            if not sid or sid.startswith("draft:"):
+                wb.notify("请先发送至少一轮对话后再压缩上下文")
+                return
+            if wb.runtime.is_generating(sid):
+                wb.notify("请在当前回合结束后再压缩上下文")
+                return
+            await session.send_custom_message(
+                "pr_submitted", {"sequence": payload.get("sequence")}
+            )
+            wb.notify("正在压缩上下文…")
+            try:
+                service = wb.service(sid)
+                instructions = text[len("/compact") :].strip()
+                await service.compact(instructions)
+                row = await asyncio.to_thread(get_thread, native_thread_id(sid))
+                messages = await asyncio.to_thread(read_thread_messages, row)
+                html_block = wb.runtime.load_history(sid, messages)
+                await wb.push_renderer("hydrate", sid=sid, html_block=html_block)
+                await wb.push_compose_state()
+                wb.notify("上下文压缩完成")
+            except (ValueError, OSError, RuntimeError, SQLiteError) as error:
+                wb.notify(f"压缩失败：{error}")
+            return
+
         if not sid:
             sid = await wb.create_thread()
         queue = wb.runtime.is_generating(sid)
@@ -341,17 +533,21 @@ def register(wb: Workbench) -> None:
         try:
             if sid.startswith("draft:"):
                 sid = await wb.promote_draft(sid)
-            prompt = await asyncio.to_thread(expand_references, text)
+            cwd = str(wb.read(wb.project_cwd) or "")
+            display_text = await asyncio.to_thread(
+                expand_skill_mentions, text, bindings, cwd
+            )
+            prompt = await asyncio.to_thread(expand_references, display_text)
             attachments = await asyncio.to_thread(
                 store_uploads,
                 native_thread_id(sid),
                 uploads,
             )
             if queue and wb.runtime.is_generating(sid):
-                wb.queued.setdefault(sid, []).append((text, attachments, prompt))
+                wb.queued.setdefault(sid, []).append((display_text, attachments, prompt))
                 await wb.push_compose_state()
             else:
-                await wb.start_turn(sid, text, attachments, prompt=prompt)
+                await wb.start_turn(sid, display_text, attachments, prompt=prompt)
         except (ValueError, OSError, RuntimeError) as error:
             wb.notify(f"发送失败：{error}")
             return
@@ -448,3 +644,140 @@ def register(wb: Workbench) -> None:
     @render.ui
     def pr_attachment_preview() -> Any:
         return build_attachment_preview(active_uploads.get() or [])
+
+    # ── 技能面板、临时重命名注销与文档查看 ─────────────────────────────────────
+
+    @reactive.effect
+    @reactive.event(input.pr_skills_toggle)
+    def toggle_skills_panel() -> None:
+        wb.skills_open.set(not wb.read(wb.skills_open))
+
+    @reactive.effect
+    @reactive.event(input.pr_skills_filter)
+    def change_skills_filter() -> None:
+        val = str(input.pr_skills_filter() or "all")
+        if val in {"all", "global", "project"}:
+            wb.skills_filter.set(val)
+
+    @reactive.effect
+    @reactive.event(input.pr_skills_refresh)
+    async def refresh_skills_panel() -> None:
+        sid = str(wb.read(wb.active_sid) or "")
+        service = wb.pool.get(sid)
+        if service is not None and not service.busy:
+            with contextlib.suppress(RuntimeError, OSError, ValueError):
+                await service.reload_commands()
+        wb.touch_skills()
+        with contextlib.suppress(RuntimeError, ValueError):
+            await wb.push_skill_catalog()
+        wb.notify("已刷新技能清单")
+
+    @reactive.effect
+    @reactive.event(input.pr_skill_toggle)
+    async def handle_skill_toggle() -> None:
+        payload = input.pr_skill_toggle()
+        if not isinstance(payload, dict):
+            return
+        path_str = str(payload.get("path") or "").strip()
+        enable = bool(payload.get("enable"))
+        cwd = str(wb.read(wb.project_cwd) or "")
+        try:
+            updated = await asyncio.to_thread(toggle_skill, path_str, enable, cwd)
+            sid = str(wb.read(wb.active_sid) or "")
+            service = wb.pool.get(sid)
+            if service is not None and not service.busy:
+                with contextlib.suppress(RuntimeError, OSError, ValueError):
+                    await service.reload_commands()
+            wb.touch_skills()
+            with contextlib.suppress(RuntimeError, ValueError):
+                await wb.push_skill_catalog()
+            wb.notify(
+                f"已{'恢复启用' if updated.enabled else '临时注销'}技能：{updated.name}"
+            )
+        except (ValueError, OSError) as exc:
+            wb.notify(f"操作技能失败：{exc}")
+
+    @reactive.effect
+    @reactive.event(input.pr_skill_insert)
+    async def insert_skill_token() -> None:
+        payload = input.pr_skill_insert()
+        if not isinstance(payload, dict):
+            return
+        name = str(payload.get("name") or "").strip()
+        path = str(payload.get("path") or "").strip()
+        if not name:
+            return
+        wb.skill_doc.set(None)
+        await session.send_custom_message(
+            "pr_composer_insert_skill", {"name": name, "path": path}
+        )
+
+    @reactive.effect
+    @reactive.event(input.pr_skill_open)
+    async def open_skill_doc() -> None:
+        payload = input.pr_skill_open()
+        if not isinstance(payload, dict):
+            return
+        path = str(payload.get("path") or "").strip()
+        fallback_name = str(payload.get("name") or "").strip()
+        cwd = str(wb.read(wb.project_cwd) or "")
+        try:
+            entry, content = await asyncio.to_thread(read_skill_content, path, cwd)
+            wb.skill_doc.set(
+                {
+                    "name": entry.name if entry else (fallback_name or Path(path).parent.name),
+                    "path": entry.path if entry else path,
+                    "source_label": entry.source_label if entry else "技能",
+                    "enabled": entry.enabled if entry else True,
+                    "content": content,
+                }
+            )
+        except (ValueError, OSError) as exc:
+            wb.notify(f"无法读取技能文档：{exc}")
+
+    @reactive.effect
+    @reactive.event(input.pr_skill_doc_close)
+    def close_skill_doc() -> None:
+        wb.skill_doc.set(None)
+
+    @output
+    @render.ui
+    def pr_skills_head_btn() -> Any:
+        wb.skills_revision.get()
+        is_open = bool(wb.skills_open.get())
+        cwd = str(wb.project_cwd.get() or "")
+        skills = list_skills(cwd)
+        enabled_count = sum(1 for item in skills if item.enabled)
+        return ui.tags.button(
+            pr_icon("lightning-charge"),
+            ui.span("技能", class_="chat-head-action-label"),
+            ui.span(str(enabled_count), class_="chat-head-badge"),
+            id="pr_toggle_skills_btn",
+            type="button",
+            class_="chat-head-action" + (" is-active" if is_open else ""),
+            title="管理与预览技能（临时重命名注销/恢复、查看 SKILL.md）",
+            aria_label="技能管理",
+            aria_expanded="true" if is_open else "false",
+            onclick="Shiny.setInputValue('pr_skills_toggle', Math.random(), {priority: 'event'})",
+        )
+
+    @output(suspend_when_hidden=False)
+    @render.ui
+    def pr_skills_panel() -> Any:
+        wb.skills_revision.get()
+        is_open = bool(wb.skills_open.get())
+        source_filter = str(wb.skills_filter.get() or "all")
+        keyword = wb.input_value("pr_skills_search")
+        cwd = str(wb.project_cwd.get() or "")
+        skills = list_skills(cwd)
+        return build_skills_panel(
+            open=is_open,
+            skills=skills,
+            keyword=keyword,
+            source_filter=source_filter,
+        )
+
+    @output
+    @render.ui
+    def pr_skill_doc_panel() -> Any:
+        return build_skill_doc_panel(wb.skill_doc.get())

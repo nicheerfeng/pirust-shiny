@@ -460,6 +460,7 @@
 		const sync = () => {
 			textarea.style.height = "0px";
 			textarea.style.height = Math.min(textarea.scrollHeight, 148) + "px";
+			window.PiRustAgent?.syncComposerHighlight?.();
 		};
 		textarea.addEventListener("input", () => {
 			sync();
@@ -537,10 +538,6 @@
 	}
 	window.PiRustAgent = { ...(window.PiRustAgent || {}), syncComposeUi };
 
-	function copyText(text) {
-		if (!text || !navigator.clipboard) return;
-		navigator.clipboard.writeText(text);
-	}
 	function bindSkillPanel() {
 		if (document.body.dataset.prSkillsBound === "1") return;
 		document.body.dataset.prSkillsBound = "1";
@@ -553,61 +550,6 @@
 					!!document.querySelector(".pr-root .token-panel.active"),
 			);
 		};
-		const tooltip = document.createElement("div");
-		tooltip.className = "pr-skill-tooltip";
-		document.body.appendChild(tooltip);
-		const moveTooltip = (event) => {
-			const x = Math.min(event.clientX + 14, window.innerWidth - 340);
-			const y = Math.min(event.clientY + 14, window.innerHeight - 120);
-			tooltip.style.left = Math.max(8, x) + "px";
-			tooltip.style.top = Math.max(8, y) + "px";
-		};
-		const showTooltip = (target, event) => {
-			const text = target.getAttribute("data-skill-tooltip") || "";
-			if (!text) return;
-			tooltip.textContent = text;
-			tooltip.classList.add("active");
-			moveTooltip(event);
-		};
-		const hideTooltip = () => {
-			tooltip.classList.remove("active");
-		};
-		document.addEventListener("click", (event) => {
-			if (!event.target.closest?.(".pr-root")) return;
-			const copyMessage = event.target.closest("[data-chat-copy]");
-			if (copyMessage) {
-				copyText(copyMessage.getAttribute("data-chat-copy") || "");
-				return;
-			}
-			const copyOne = event.target.closest("[data-skill-copy]");
-			if (copyOne) {
-				copyText(copyOne.getAttribute("data-skill-copy") || "");
-				return;
-			}
-			const copySelected = event.target.closest("[data-skill-copy-selected]");
-			if (copySelected) {
-				const checks = Array.from(
-					document.querySelectorAll(".pr-root .skill-check:checked"),
-				);
-				copyText(
-					checks
-						.map((item) => item.getAttribute("data-skill-ref") || "")
-						.filter(Boolean)
-						.join("\n"),
-				);
-				return;
-			}
-		});
-		document.addEventListener("mouseover", (event) => {
-			const target = event.target.closest?.(".pr-root [data-skill-tooltip]");
-			if (target) showTooltip(target, event);
-		});
-		document.addEventListener("mousemove", (event) => {
-			if (tooltip.classList.contains("active")) moveTooltip(event);
-		});
-		document.addEventListener("mouseout", (event) => {
-			if (event.target.closest?.(".pr-root [data-skill-tooltip]")) hideTooltip();
-		});
 		const observerTarget = rootNode() || document.body;
 		new MutationObserver(syncSkillsOpen).observe(observerTarget, {
 			childList: true,
@@ -615,6 +557,13 @@
 			attributes: true,
 			attributeFilter: ["class"],
 		});
+		if (window.jQuery) {
+			window.jQuery(document).on("shiny:value", (event) => {
+				if (event.target?.id === "pr_skills_panel") {
+					requestAnimationFrame(syncSkillsOpen);
+				}
+			});
+		}
 		syncSkillsOpen();
 	}
 	function hydrateThreadGraph(model, drawflow) {

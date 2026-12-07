@@ -389,6 +389,8 @@
 					!e.isComposing &&
 					e.keyCode !== 229
 				) {
+					var comp = document.getElementById("pr-workbench-completions");
+					if (comp && !comp.hidden) return;
 					e.preventDefault();
 					submitDraft();
 				}
@@ -408,19 +410,33 @@
 			false,
 		);
 
-		// 行内重命名：点铅笔后标题变成输入框，Enter 提交，Esc/失焦取消
-		function startInlineRename(btn) {
-			var row = btn.closest(".thread-row");
+		// ── 侧栏线程交互：220ms 单击防抖选定、双击/F2 行内重命名、右键菜单 ──────
+		var threadSelectTimer = null;
+		var activeRenameState = null;
+
+		function clearThreadSelectTimer() {
+			if (threadSelectTimer) {
+				clearTimeout(threadSelectTimer);
+				threadSelectTimer = null;
+			}
+		}
+
+		function startInlineRename(target) {
+			var row = target?.classList?.contains("thread-row")
+				? target
+				: target?.closest?.(".thread-row");
 			if (!row) return;
+			var sid = row.getAttribute("data-sid") || "";
+			if (!sid || sid.startsWith("draft:")) return;
 			var label = row.querySelector(".thread-title-text");
 			if (!label || row.querySelector(".thread-rename-input")) return;
-			var sid = row.getAttribute("data-sid") || "";
-			var original = label.textContent;
+			var original = label.textContent || row.getAttribute("data-title") || "";
 			var field = document.createElement("input");
 			field.type = "text";
 			field.className = "thread-rename-input";
 			field.value = original;
 			field.maxLength = 100;
+			activeRenameState = { sid: sid, original: original, draft: original };
 			label.replaceWith(field);
 			field.focus();
 			field.select();
@@ -428,11 +444,12 @@
 			function finish(commit) {
 				if (done) return;
 				done = true;
+				activeRenameState = null;
 				var value = (field.value || "").trim();
 				var span = document.createElement("span");
 				span.className = "thread-title-text";
 				span.textContent = commit && value ? value : original;
-				field.replaceWith(span);
+				if (field.isConnected) field.replaceWith(span);
 				if (commit && value && value !== original) {
 					window.Shiny.setInputValue(
 						"pr_thread_rename",
@@ -441,6 +458,11 @@
 					);
 				}
 			}
+			field.addEventListener("input", () => {
+				if (activeRenameState && activeRenameState.sid === sid) {
+					activeRenameState.draft = field.value;
+				}
+			});
 			field.addEventListener("keydown", (event) => {
 				if (event.key === "Enter") {
 					event.preventDefault();
@@ -457,24 +479,331 @@
 			field.addEventListener("click", (event) => {
 				event.stopPropagation();
 			});
+			field.addEventListener("dblclick", (event) => {
+				event.stopPropagation();
+			});
 		}
+
+		// 消息区交互：复制（1.6s 对勾）、终轮回撤编辑、按消息分叉、Escape 关闭弹层
+		document.addEventListener(
+			"click",
+			(e) => {
+				if (!e.target.closest?.(".pr-root")) return;
+				var copyBtn = e.target.closest?.(".nb-msg-copy[data-chat-copy]");
+				if (copyBtn) {
+					e.preventDefault();
+					e.stopPropagation();
+					var txt = copyBtn.getAttribute("data-chat-copy") || "";
+					if (txt && navigator.clipboard?.writeText) {
+						navigator.clipboard.writeText(txt).catch(() => {});
+					}
+					copyBtn.classList.add("is-copied");
+					setTimeout(() => copyBtn.classList.remove("is-copied"), 1600);
+					return;
+				}
+				var rollbackBtn = e.target.closest?.("[data-chat-rollback]");
+				if (rollbackBtn) {
+					e.preventDefault();
+					e.stopPropagation();
+					var entryId = rollbackBtn.getAttribute("data-entry-id") || "";
+					window.Shiny.setInputValue(
+						"pr_turn_rollback",
+						{ entry_id: entryId, nonce: Date.now() },
+						{ priority: "event" },
+					);
+					return;
+				}
+				var skillPill = e.target.closest?.(".nb-skill-pill[data-skill-path]");
+				if (skillPill) {
+					e.preventDefault();
+					e.stopPropagation();
+					var sPath = skillPill.getAttribute("data-skill-path") || "";
+					var sName = skillPill.getAttribute("data-skill-name") || "";
+					if (sPath) {
+						window.Shiny.setInputValue(
+							"pr_skill_open",
+							{ path: sPath, name: sName, ts: Date.now() },
+							{ priority: "event" },
+						);
+					}
+					return;
+				}
+				var docCopyBtn = e.target.closest?.("[data-skill-doc-copy]");
+				if (docCopyBtn) {
+					e.preventDefault();
+					e.stopPropagation();
+					var dPath = docCopyBtn.getAttribute("data-skill-doc-copy") || "";
+					if (dPath && navigator.clipboard?.writeText) {
+						navigator.clipboard.writeText(dPath).catch(() => {});
+					}
+					window.Shiny.setInputValue("pr_ft_copied", dPath, { priority: "event" });
+					return;
+				}
+				var forkBtn = e.target.closest?.("[data-chat-fork]");
+				if (forkBtn) {
+					e.preventDefault();
+					e.stopPropagation();
+					var fEntryId = forkBtn.getAttribute("data-chat-fork") || "";
+					var fRole = forkBtn.getAttribute("data-msg-role") || "assistant";
+					if (!fEntryId) return;
+					window.Shiny.setInputValue(
+						"pr_msg_fork",
+						{ entry_id: fEntryId, role: fRole, nonce: Date.now() },
+						{ priority: "event" },
+					);
+					return;
+				}
+			},
+			false,
+		);
+
 		window.PiRustAgent = {
 			...(window.PiRustAgent || {}),
 			startInlineRename: startInlineRename,
 		};
 
+		// 保护正在重命名的输入框不被侧栏重渲染瞬间打断
+		if (window.jQuery) {
+			window.jQuery(document).on("shiny:value", (event) => {
+				if (event.target?.id === "pr_sidebar_threads" && activeRenameState) {
+					var snapshot = { ...activeRenameState };
+					requestAnimationFrame(() => {
+						var row = document.querySelector(
+							`#pr_sidebar_threads .thread-row[data-sid="${CSS.escape(snapshot.sid)}"]`,
+						);
+						if (!row || row.querySelector(".thread-rename-input")) return;
+						startInlineRename(row);
+						var input = row.querySelector(".thread-rename-input");
+						if (input) {
+							input.value = snapshot.draft;
+							input.focus();
+						}
+					});
+				}
+			});
+		}
+
+		// 右键菜单与确认弹窗状态
+		var ctxMenu = () => document.getElementById("pr-thread-context-menu");
+		var ctxTargetSid = "";
+		var ctxTargetTitle = "";
+
+		function hideThreadContextMenu() {
+			var menu = ctxMenu();
+			if (menu) {
+				menu.hidden = true;
+				menu.removeAttribute("data-target-sid");
+			}
+		}
+
+		function showThreadContextMenu(row, clientX, clientY) {
+			var menu = ctxMenu();
+			if (!menu || !row) return;
+			var sid = row.getAttribute("data-sid") || "";
+			if (!sid) return;
+			var archived = row.getAttribute("data-archived") === "1";
+			var running = row.getAttribute("data-running") === "1";
+			var isDraft = sid.startsWith("draft:");
+			ctxTargetSid = sid;
+			ctxTargetTitle =
+				row.getAttribute("data-title") ||
+				row.querySelector(".thread-title-text")?.textContent ||
+				"该会话";
+
+			menu.querySelectorAll("[data-ctx-scope]").forEach((el) => {
+				var scope = el.getAttribute("data-ctx-scope");
+				var show =
+					scope === "both" ||
+					(archived && scope === "archived") ||
+					(!archived && scope === "active");
+				el.hidden = !show;
+				var op = el.getAttribute("data-pr-thread-ctx-op");
+				if (op === "rename") {
+					el.disabled = isDraft;
+				} else if (op === "fork" || op === "archive" || op === "delete") {
+					el.disabled = isDraft || running;
+				} else if (op === "export" || op === "export_json" || op === "unarchive") {
+					el.disabled = isDraft;
+				}
+			});
+			// 同步分隔线可见性：避免连续出现或首尾出现分隔线
+			menu.querySelectorAll(".pr-ctx-sep").forEach((sep) => {
+				sep.hidden = false;
+			});
+
+			menu.setAttribute("data-target-sid", sid);
+			menu.hidden = false;
+			var rect = menu.getBoundingClientRect();
+			var x = Math.min(clientX, Math.max(8, window.innerWidth - rect.width - 10));
+			var y = Math.min(clientY, Math.max(8, window.innerHeight - rect.height - 10));
+			menu.style.left = `${x}px`;
+			menu.style.top = `${y}px`;
+		}
+
+		var confirmActionCb = null;
+		function openConfirmModal({ title, desc, confirmText, onConfirm }) {
+			var modal = document.getElementById("pr-confirm-modal");
+			if (!modal) return;
+			var tEl = document.getElementById("pr-confirm-title");
+			var dEl = document.getElementById("pr-confirm-desc");
+			var okBtn = document.getElementById("pr-confirm-ok");
+			if (tEl) tEl.textContent = title || "确认操作";
+			if (dEl) dEl.textContent = desc || "";
+			if (okBtn) okBtn.textContent = confirmText || "确认";
+			confirmActionCb = onConfirm || null;
+			modal.hidden = false;
+			okBtn?.focus();
+		}
+
+		function closeConfirmModal() {
+			var modal = document.getElementById("pr-confirm-modal");
+			if (modal) modal.hidden = true;
+			confirmActionCb = null;
+		}
+
+		// 单击防抖（220ms）选中会话
 		document.addEventListener(
 			"click",
 			(e) => {
-				if (!e.target.closest?.(".pr-root")) return;
-				var renameBtn = e.target.closest?.(".thread-row-action-rename");
-				if (renameBtn) {
+				if (!e.target.closest?.(".pr-root")) {
+					hideThreadContextMenu();
+					return;
+				}
+				if (e.target.closest?.("#pr-confirm-ok")) {
+					var cb = confirmActionCb;
+					closeConfirmModal();
+					if (typeof cb === "function") cb();
+					return;
+				}
+				if (e.target.closest?.("[data-pr-confirm-cancel]")) {
+					closeConfirmModal();
+					return;
+				}
+				var ctxBtn = e.target.closest?.("[data-pr-thread-ctx-op]");
+				if (ctxBtn) {
 					e.preventDefault();
 					e.stopPropagation();
-					startInlineRename(renameBtn);
+					var op = ctxBtn.getAttribute("data-pr-thread-ctx-op") || "";
+					var sid = ctxTargetSid;
+					var title = ctxTargetTitle;
+					hideThreadContextMenu();
+					if (!sid || ctxBtn.disabled) return;
+					if (op === "rename") {
+						var targetRow = document.querySelector(
+							`#pr_sidebar_threads .thread-row[data-sid="${CSS.escape(sid)}"]`,
+						);
+						if (targetRow) startInlineRename(targetRow);
+					} else if (op === "delete") {
+						openConfirmModal({
+							title: "确认彻底删除会话",
+							desc: `将把「${title}」移入系统回收站，并从会话列表移除。此操作不可撤销。`,
+							confirmText: "移入回收站",
+							onConfirm: () => {
+								window.Shiny.setInputValue(
+									"pr_thread_action",
+									{ sid: sid, action: "delete" },
+									{ priority: "event" },
+								);
+							},
+						});
+					} else if (op) {
+						window.Shiny.setInputValue(
+							"pr_thread_action",
+							{ sid: sid, action: op },
+							{ priority: "event" },
+						);
+					}
+					return;
+				}
+				if (!e.target.closest?.("#pr-thread-context-menu")) {
+					hideThreadContextMenu();
+				}
+
+				if (e.target.closest?.(".thread-rename-input")) return;
+				var mainEl = e.target.closest?.(".thread-main[data-thread-select]");
+				if (mainEl) {
+					if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+						return;
+					}
+					var sid = mainEl.getAttribute("data-thread-select") || "";
+					if (!sid) return;
+					clearThreadSelectTimer();
+					threadSelectTimer = setTimeout(() => {
+						threadSelectTimer = null;
+						window.Shiny.setInputValue("pr_thread_select", sid, {
+							priority: "event",
+						});
+					}, 220);
 				}
 			},
+			false,
+		);
+
+		// 双击标题行内重命名（取消单击防抖）
+		document.addEventListener(
+			"dblclick",
+			(e) => {
+				var mainEl = e.target.closest?.(".thread-main[data-thread-select]");
+				if (!mainEl || !e.target.closest?.(".pr-root")) return;
+				if (e.target.closest?.(".thread-rename-input")) return;
+				clearThreadSelectTimer();
+				e.preventDefault();
+				e.stopPropagation();
+				startInlineRename(mainEl);
+			},
 			true,
+		);
+
+		// F2 快捷键重命名聚焦线程；Escape 关闭活跃弹层与菜单
+		document.addEventListener(
+			"keydown",
+			(e) => {
+				if (e.key === "Escape") {
+					hideThreadContextMenu();
+					closeConfirmModal();
+					if (document.querySelector(".pr-root .skill-doc-panel.active")) {
+						window.Shiny?.setInputValue("pr_skill_doc_close", Date.now(), {
+							priority: "event",
+						});
+					} else if (document.querySelector(".pr-root .branch-panel.active")) {
+						window.Shiny?.setInputValue("pr_branch_close", Date.now(), {
+							priority: "event",
+						});
+					} else if (document.querySelector(".pr-root .picker-panel.active")) {
+						window.Shiny?.setInputValue("pr_picker_close", Date.now(), {
+							priority: "event",
+						});
+					} else if (document.querySelector(".pr-root .settings-panel.active")) {
+						window.Shiny?.setInputValue("pr_cancel_settings", Date.now(), {
+							priority: "event",
+						});
+					}
+					return;
+				}
+				if (e.key === "F2") {
+					var row = document.activeElement?.closest?.(".thread-row[data-sid]");
+					if (row && !row.querySelector(".thread-rename-input")) {
+						clearThreadSelectTimer();
+						e.preventDefault();
+						startInlineRename(row);
+					}
+				}
+			},
+			false,
+		);
+
+		// 右键菜单弹出
+		document.addEventListener(
+			"contextmenu",
+			(e) => {
+				var row = e.target.closest?.("#pr_sidebar_threads .thread-row[data-sid]");
+				if (!row || e.target.closest?.(".thread-rename-input")) return;
+				clearThreadSelectTimer();
+				e.preventDefault();
+				e.stopPropagation();
+				showThreadContextMenu(row, e.clientX, e.clientY);
+			},
+			false,
 		);
 
 		// ── 懒加载就绪握手：DOM 与所有 custom handler 就位后再通知后端 sync_client ──
@@ -490,6 +819,7 @@
 			hydrateModelCatalog();
 			syncModelLabel();
 			window.PiRustAgent.syncComposeUi();
+			window.PiRustAgent.syncComposerHighlight?.();
 			if (host.dataset.prReadySent !== "1" && window.Shiny?.setInputValue) {
 				host.dataset.prReadySent = "1";
 				window.Shiny.setInputValue("pr_client_ready", Date.now(), {

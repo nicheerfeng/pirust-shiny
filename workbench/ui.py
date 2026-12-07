@@ -16,7 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from htmltools import HTMLDependency
+from markdown_it import MarkdownIt
 from shiny import ui
+
+_SKILL_MD = MarkdownIt("commonmark", {"html": False}).disable("image")
 
 from .config import (
     MAX_PROVIDER_MODELS,
@@ -157,20 +160,7 @@ def thread_row(
     archived: bool = False,
 ) -> Any:
     active = " active" if item.sid == active_sid else ""
-
-    def row_action(name: str, icon_name: str, title: str) -> Any:
-        payload = json.dumps({"sid": item.sid, "action": name})
-        return ui.tags.button(
-            pr_icon(icon_name),
-            type="button",
-            class_=f"thread-row-action thread-row-action-{name}",
-            title=title,
-            onclick=(
-                "event.stopPropagation();"
-                f"Shiny.setInputValue('pr_thread_action', {payload}, {{priority: 'event'}})"
-            ),
-        )
-
+    running = runtime.is_generating(item.sid)
     return ui.div(
         ui.div(
             ui.div(
@@ -185,28 +175,16 @@ def thread_row(
                 class_="thread-title",
             ),
             class_="thread-main",
-            onclick=f"Shiny.setInputValue('pr_thread_select', {json.dumps(item.sid)}, {{priority: 'event'}})",
-        ),
-        ui.div(
-            *(
-                (
-                    row_action("unarchive", "arrow-counterclockwise", "恢复到项目"),
-                    row_action("export", "box-arrow-down", "导出 Markdown"),
-                    row_action("export_json", "filetype-json", "导出结构化会话"),
-                )
-                if archived
-                else (
-                    row_action("rename", "pencil", "重命名"),
-                    row_action("fork", "git", "从末尾分叉"),
-                    row_action("export", "box-arrow-down", "导出 Markdown"),
-                    row_action("export_json", "filetype-json", "导出结构化会话"),
-                    row_action("archive", "archive", "归档"),
-                )
-            ),
-            class_="thread-row-actions",
+            tabindex="0",
+            **{"data-thread-select": item.sid},
         ),
         thread_state(runtime, item.sid),
-        {"data-sid": item.sid},
+        {
+            "data-sid": item.sid,
+            "data-archived": "1" if archived else "0",
+            "data-running": "1" if running else "0",
+            "data-title": item.title,
+        },
         class_=f"thread-row{active}" + (" is-archived" if archived else ""),
     )
 
@@ -629,8 +607,9 @@ def build_picker_panel(
                 ui.tags.button(
                     pr_icon("x-lg"),
                     type="button",
-                    class_="picker-icon-btn",
+                    class_="pr-dialog-close",
                     title="关闭",
+                    aria_label="关闭",
                     onclick="Shiny.setInputValue('pr_picker_close', Math.random(), {priority: 'event'})",
                 ),
                 class_="picker-head",
@@ -1138,6 +1117,10 @@ def build_settings(
         ui.tags.h3(localized("外观", "Appearance", "外觀"), class_="settings-block-title mb-0"),
         ui.div(
             settings_row(
+                localized("侧栏位置", "Sidebar position", "側欄位置"),
+                ui.input_select("pr_sidebar_position", None, choices={"left": "左侧", "right": "右侧"}),
+            ),
+            settings_row(
                 localized("界面语言", "Interface language", "介面語言"),
                 ui.input_select(
                     "pr_workspace_language",
@@ -1227,7 +1210,7 @@ def build_settings(
                 ui.tags.button(
                     pr_icon("x-lg"),
                     type="button",
-                    class_="settings-sheet-close",
+                    class_="pr-dialog-close settings-sheet-close",
                     title="关闭",
                     aria_label="关闭",
                     onclick="Shiny.setInputValue('pr_cancel_settings', Math.random(), {priority: 'event'})",
@@ -1244,6 +1227,335 @@ def build_settings(
         class_=f"pr-modal settings-panel{active}",
         data_pr_settings_section=active_section,
         onclick="if (event.target === this) Shiny.setInputValue('pr_cancel_settings', Math.random(), {priority: 'event'})",
+    )
+
+
+def build_branch_panel(state: dict[str, Any] | None) -> Any:
+    """构建会话分支现代弹层，替代原生 Bootstrap ui.modal。"""
+    if not isinstance(state, dict):
+        return None
+    sid = str(state.get("sid") or "")
+    nodes = list(state.get("nodes") or [])
+    depth: dict[str, int] = {}
+    rows: list[Any] = []
+    for node in nodes:
+        nid = str(node.get("id") or "")
+        parent = node.get("parent")
+        depth[nid] = min(5, depth.get(parent, -1) + 1)
+        role = str(node.get("role") or "")
+        role_badge = "用户" if role == "user" else ("助手" if role == "assistant" else "节点")
+        leaf_badge = (
+            ui.span("当前末端", class_="branch-badge is-leaf")
+            if node.get("leaf")
+            else None
+        )
+        rows.append(
+            ui.div(
+                ui.div(
+                    ui.span(role_badge, class_=f"branch-role is-{role or 'meta'}"),
+                    leaf_badge,
+                    ui.span(
+                        str(node.get("text") or ""),
+                        class_="branch-row-text",
+                        title=str(node.get("text") or ""),
+                    ),
+                    class_="branch-row-main",
+                ),
+                ui.div(
+                    ui.tags.button(
+                        "从这里继续",
+                        type="button",
+                        class_="wbtn wbtn-ghost branch-act-btn",
+                        onclick=f"Shiny.setInputValue('pr_branch_continue', {json.dumps(json.dumps([sid, nid, True]))}, {{priority: 'event'}})",
+                    ),
+                    ui.tags.button(
+                        "编辑这条消息",
+                        type="button",
+                        class_="wbtn wbtn-ghost branch-act-btn",
+                        onclick=f"Shiny.setInputValue('pr_branch_continue', {json.dumps(json.dumps([sid, nid, False]))}, {{priority: 'event'}})",
+                    )
+                    if role == "user"
+                    else None,
+                    class_="branch-row-actions",
+                ),
+                style=f"--branch-indent:{depth[nid]}",
+                class_="branch-row",
+            )
+        )
+
+    body = (
+        ui.div(*rows, class_="branch-list pr-branch-list")
+        if rows
+        else ui.div("此会话暂无可分叉历史", class_="branch-empty")
+    )
+    return ui.div(
+        ui.div(
+            class_="pr-modal-backdrop",
+            onclick="Shiny.setInputValue('pr_branch_close', Math.random(), {priority: 'event'})",
+        ),
+        ui.div(
+            ui.div(
+                ui.div(
+                    pr_icon("diagram-3"),
+                    ui.span("会话分支", class_="pr-dialog-title"),
+                    class_="pr-dialog-title-wrap",
+                ),
+                ui.tags.button(
+                    pr_icon("x-lg"),
+                    type="button",
+                    class_="pr-dialog-close",
+                    title="关闭",
+                    aria_label="关闭",
+                    onclick="Shiny.setInputValue('pr_branch_close', Math.random(), {priority: 'event'})",
+                ),
+                class_="pr-dialog-head",
+            ),
+            ui.div(body, class_="branch-sheet-body"),
+            class_="pr-modal-card branch-sheet",
+        ),
+        class_="pr-modal branch-panel active",
+        role="dialog",
+        **{"aria-modal": "true", "aria-label": "会话分支"},
+    )
+
+
+def build_skills_panel(
+    *,
+    open: bool,
+    skills: list[Any],
+    keyword: str = "",
+    source_filter: str = "all",
+) -> Any:
+    """构建右侧视觉化技能管理抽屉：搜索、来源筛选、启停重命名注销、插入 $ 与查看文档。"""
+    active = " active" if open else ""
+    active_filter = source_filter if source_filter in {"all", "global", "project"} else "all"
+    kw = str(keyword or "").strip().casefold()
+
+    total = len(skills)
+    enabled_total = sum(1 for item in skills if item.enabled)
+
+    filtered: list[Any] = []
+    for item in skills:
+        is_project = str(item.source or "").startswith("project-")
+        if active_filter == "project" and not is_project:
+            continue
+        if active_filter == "global" and is_project:
+            continue
+        if kw and not (
+            kw in item.name.casefold()
+            or kw in str(item.description or "").casefold()
+            or kw in str(item.path or "").casefold()
+        ):
+            continue
+        filtered.append(item)
+
+    cards: list[Any] = []
+    for item in filtered:
+        next_enable = not item.enabled
+        toggle_payload = json.dumps({"path": item.path, "enable": next_enable})
+        insert_payload = json.dumps({"name": item.name, "path": item.path})
+        open_payload = json.dumps({"path": item.path, "name": item.name})
+        cards.append(
+            ui.div(
+                ui.div(
+                    ui.tags.button(
+                        ui.span(f"${item.name}", class_="skill-card-name"),
+                        type="button",
+                        class_="skill-card-title-btn",
+                        title=f"查看 {item.name} 技能文档",
+                        onclick=f"Shiny.setInputValue('pr_skill_open', {open_payload}, {{priority: 'event'}})",
+                    ),
+                    ui.span(item.source_label, class_="skill-source-badge"),
+                    ui.tags.button(
+                        ui.span(class_="skill-switch-thumb"),
+                        type="button",
+                        role="switch",
+                        class_="skill-switch" + (" is-on" if item.enabled else ""),
+                        **{
+                            "aria-checked": "true" if item.enabled else "false",
+                            "aria-label": f"{'临时注销' if item.enabled else '恢复启用'}技能 {item.name}",
+                        },
+                        title="点击临时注销（重命名为 .disabled，可随时恢复）"
+                        if item.enabled
+                        else "点击恢复启用（还原为原文件名）",
+                        onclick=f"Shiny.setInputValue('pr_skill_toggle', {toggle_payload}, {{priority: 'event'}})",
+                    ),
+                    class_="skill-card-head",
+                ),
+                ui.div(
+                    item.description or "暂无技能描述，可点击查看 SKILL.md",
+                    class_="skill-card-desc",
+                    title=item.description or item.path,
+                ),
+                ui.div(
+                    ui.span(
+                        "已启用" if item.enabled else "已注销",
+                        class_="skill-state-pill" + (" is-enabled" if item.enabled else " is-disabled"),
+                    ),
+                    ui.div(
+                        ui.tags.button(
+                            pr_icon("terminal"),
+                            ui.span("插入 $"),
+                            type="button",
+                            class_="wbtn wbtn-ghost skill-act-btn",
+                            disabled=not item.enabled,
+                            title="在输入框插入 $skill 引用" if item.enabled else "请先恢复启用该技能",
+                            onclick=f"Shiny.setInputValue('pr_skill_insert', {insert_payload}, {{priority: 'event'}})",
+                        ),
+                        ui.tags.button(
+                            pr_icon("file-earmark-text"),
+                            ui.span("文档"),
+                            type="button",
+                            class_="wbtn wbtn-ghost skill-act-btn",
+                            title=item.path,
+                            onclick=f"Shiny.setInputValue('pr_skill_open', {open_payload}, {{priority: 'event'}})",
+                        ),
+                        class_="skill-card-actions",
+                    ),
+                    class_="skill-card-foot",
+                ),
+                class_="skill-card" + ("" if item.enabled else " is-disabled"),
+            )
+        )
+
+    if not cards:
+        empty_msg = (
+            "没有匹配的技能"
+            if (kw or active_filter != "all")
+            else "未在项目 .pi/skills、工作台或 ~/.agents/skills 找到技能"
+        )
+        cards = [ui.div(empty_msg, class_="skills-empty")]
+
+    filter_tabs = ui.div(
+        *[
+            ui.tags.button(
+                label,
+                type="button",
+                class_="skills-filter-tab" + (" is-active" if key == active_filter else ""),
+                onclick=f"Shiny.setInputValue('pr_skills_filter', {json.dumps(key)}, {{priority: 'event'}})",
+            )
+            for key, label in (("all", "全部"), ("global", "全局"), ("project", "项目"))
+        ],
+        class_="skills-filter-tabs",
+    )
+
+    return ui.div(
+        ui.div(
+            ui.div(
+                pr_icon("lightning-charge"),
+                ui.span("技能管理", class_="skills-panel-title"),
+                ui.span(f"{enabled_total}/{total}", class_="skills-count-badge"),
+                class_="skills-head-ident",
+            ),
+            ui.div(
+                ui.tags.button(
+                    pr_icon("arrow-clockwise"),
+                    type="button",
+                    class_="pr-dialog-close",
+                    title="重新扫描并同步运行器技能",
+                    aria_label="刷新技能列表",
+                    onclick="Shiny.setInputValue('pr_skills_refresh', Math.random(), {priority: 'event'})",
+                ),
+                ui.tags.button(
+                    pr_icon("x-lg"),
+                    type="button",
+                    class_="pr-dialog-close",
+                    title="关闭技能面板",
+                    aria_label="关闭技能面板",
+                    onclick="Shiny.setInputValue('pr_skills_toggle', Math.random(), {priority: 'event'})",
+                ),
+                class_="skills-head-actions",
+            ),
+            class_="skills-head",
+        ),
+        ui.div(
+            ui.input_text(
+                "pr_skills_search",
+                None,
+                value=keyword,
+                placeholder="筛选技能名称或描述…",
+            ),
+            filter_tabs,
+            ui.div(
+                "注销仅重命名为 .disabled 备份，不删除技能目录；恢复后立即可用。",
+                class_="skills-hint",
+            ),
+            class_="skills-controls",
+        ),
+        ui.div(*cards, class_="skills-list"),
+        class_=f"skills-panel{active}",
+        aria_hidden="false" if open else "true",
+    )
+
+
+def build_skill_doc_panel(doc: dict[str, Any] | None) -> Any:
+    """构建技能 SKILL.md 文档预览现代弹层。"""
+    if not isinstance(doc, dict):
+        return None
+    name = str(doc.get("name") or "技能文档")
+    path = str(doc.get("path") or "")
+    source_label = str(doc.get("source_label") or "技能")
+    enabled = bool(doc.get("enabled", True))
+    content = str(doc.get("content") or "")
+    rendered_html = _SKILL_MD.render(content)
+    return ui.div(
+        ui.div(
+            class_="pr-modal-backdrop",
+            onclick="Shiny.setInputValue('pr_skill_doc_close', Math.random(), {priority: 'event'})",
+        ),
+        ui.div(
+            ui.div(
+                ui.div(
+                    pr_icon("lightning-charge"),
+                    ui.span(f"${name}", class_="pr-dialog-title"),
+                    ui.span(source_label, class_="skill-source-badge"),
+                    ui.span(
+                        "已启用" if enabled else "已注销",
+                        class_="skill-state-pill" + (" is-enabled" if enabled else " is-disabled"),
+                    ),
+                    class_="pr-dialog-title-wrap",
+                ),
+                ui.tags.button(
+                    pr_icon("x-lg"),
+                    type="button",
+                    class_="pr-dialog-close",
+                    title="关闭",
+                    aria_label="关闭",
+                    onclick="Shiny.setInputValue('pr_skill_doc_close', Math.random(), {priority: 'event'})",
+                ),
+                class_="pr-dialog-head",
+            ),
+            ui.div(
+                ui.tags.code(path, class_="skill-doc-path", title=path),
+                ui.div(
+                    ui.tags.button(
+                        pr_icon("copy"),
+                        ui.span("复制路径"),
+                        type="button",
+                        class_="wbtn wbtn-ghost skill-act-btn",
+                        data_skill_doc_copy=path,
+                    ),
+                    ui.tags.button(
+                        pr_icon("terminal"),
+                        ui.span("插入 $"),
+                        type="button",
+                        class_="wbtn wbtn-ghost skill-act-btn",
+                        disabled=not enabled,
+                        onclick=f"Shiny.setInputValue('pr_skill_insert', {json.dumps({'name': name, 'path': path})}, {{priority: 'event'}})",
+                    ),
+                    class_="skill-doc-meta-actions",
+                ),
+                class_="skill-doc-meta-bar",
+            ),
+            ui.div(
+                ui.div(ui.HTML(rendered_html), class_="pr-ft-markdown"),
+                class_="skill-doc-body",
+            ),
+            class_="pr-modal-card skill-doc-sheet",
+        ),
+        class_="pr-modal skill-doc-panel active",
+        role="dialog",
+        **{"aria-modal": "true", "aria-label": f"技能文档：{name}"},
     )
 
 
@@ -1435,6 +1747,115 @@ def build_app_ui(
         hidden=True,
     )
 
+    thread_context_menu = ui.div(
+        ui.tags.button(
+            pr_icon("pencil"),
+            ui.span("重命名", class_="pr-ft-ctx-label"),
+            ui.span("双击 / F2", class_="pr-ft-ctx-hint"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_thread_ctx_op="rename",
+            data_ctx_scope="active",
+        ),
+        ui.tags.button(
+            pr_icon("git"),
+            ui.span("分叉线程", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_thread_ctx_op="fork",
+            data_ctx_scope="active",
+        ),
+        ui.tags.button(
+            pr_icon("arrow-counterclockwise"),
+            ui.span("恢复到项目", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_thread_ctx_op="unarchive",
+            data_ctx_scope="archived",
+        ),
+        ui.div(class_="pr-ctx-sep", role="separator"),
+        ui.tags.button(
+            pr_icon("box-arrow-down"),
+            ui.span("导出 Markdown", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_thread_ctx_op="export",
+            data_ctx_scope="both",
+        ),
+        ui.tags.button(
+            pr_icon("filetype-json"),
+            ui.span("导出 JSON", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_thread_ctx_op="export_json",
+            data_ctx_scope="both",
+        ),
+        ui.div(class_="pr-ctx-sep", role="separator"),
+        ui.tags.button(
+            pr_icon("archive"),
+            ui.span("归档线程", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item is-danger",
+            data_pr_thread_ctx_op="archive",
+            data_ctx_scope="active",
+        ),
+        ui.tags.button(
+            pr_icon("trash3"),
+            ui.span("彻底删除", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item is-danger",
+            data_pr_thread_ctx_op="delete",
+            data_ctx_scope="archived",
+        ),
+        id="pr-thread-context-menu",
+        class_="pr-ft-context-menu pr-thread-context-menu",
+        role="menu",
+        hidden=True,
+    )
+
+    confirm_modal = ui.div(
+        ui.div(class_="pr-modal-backdrop", **{"data-pr-confirm-cancel": "1"}),
+        ui.div(
+            ui.div(
+                ui.span("确认删除会话", id="pr-confirm-title", class_="pr-dialog-title"),
+                ui.tags.button(
+                    pr_icon("x-lg"),
+                    type="button",
+                    class_="pr-dialog-close",
+                    title="关闭",
+                    aria_label="关闭",
+                    **{"data-pr-confirm-cancel": "1"},
+                ),
+                class_="pr-dialog-head",
+            ),
+            ui.div(
+                ui.p("", id="pr-confirm-desc", class_="pr-confirm-desc"),
+                class_="pr-confirm-body",
+            ),
+            ui.div(
+                ui.tags.button(
+                    "取消",
+                    type="button",
+                    class_="wbtn wbtn-ghost",
+                    **{"data-pr-confirm-cancel": "1"},
+                ),
+                ui.tags.button(
+                    "确认删除",
+                    id="pr-confirm-ok",
+                    type="button",
+                    class_="wbtn wbtn-danger-solid",
+                ),
+                class_="pr-confirm-foot",
+            ),
+            class_="pr-modal-card pr-confirm-sheet",
+        ),
+        id="pr-confirm-modal",
+        class_="pr-modal confirm-panel",
+        hidden=True,
+        role="dialog",
+        **{"aria-modal": "true", "aria-labelledby": "pr-confirm-title"},
+    )
+
     lightbox = ui.div(
         ui.div(
             ui.div(
@@ -1450,7 +1871,7 @@ def build_app_ui(
                 ui.tags.button(
                     pr_icon("x-lg"),
                     type="button",
-                    class_="pr-lightbox-close",
+                    class_="pr-dialog-close pr-lightbox-close",
                     title="关闭预览",
                     aria_label="关闭预览",
                 ),
@@ -1483,10 +1904,12 @@ def build_app_ui(
                     class_="side-tool pr-footer-settings-btn",
                     onclick="Shiny.setInputValue('pr_toggle_settings', Math.random(), {priority: 'event'})",
                 ),
+                ui.tags.button("⇤", type="button", id="pr_side_hide", class_="chat-head-action", title="折叠侧栏", aria_label="折叠侧栏"),
                 class_="pr-sidebar-footer",
             ),
             class_="pr-sidebar",
         ),
+        ui.div(id="pr_side_grip", role="separator", tabindex="0", aria_orientation="vertical", aria_label="调整侧栏宽度", title="拖动调整侧栏宽度"),
         ui.tags.main(
             ui.tags.section(
                 ui.output_ui("pr_workspace_files"),
@@ -1506,7 +1929,12 @@ def build_app_ui(
                 ui.card(
                     ui.card_header(
                         ui.div(
+                            ui.tags.button("☰", type="button", id="pr_side_show", class_="chat-head-action", title="展开侧栏", aria_label="展开侧栏"),
                             ui.output_ui("pr_chat_title"),
+                            class_="chat-head",
+                        ),
+                        ui.div(
+                            ui.output_ui("pr_skills_head_btn"),
                             ui.tags.button(
                                 pr_icon("diagram-3"),
                                 type="button",
@@ -1515,7 +1943,7 @@ def build_app_ui(
                                 aria_label="会话分支",
                                 onclick="Shiny.setInputValue('pr_branch_open', Math.random(), {priority: 'event'})",
                             ),
-                            class_="chat-head",
+                            class_="chat-head-tools",
                         ),
                     ),
                     ui.card_body(
@@ -1524,7 +1952,7 @@ def build_app_ui(
                                 id="pr_chat_renderer_host", class_="nb-chat-host"
                             ),
                             ui.tags.div(
-                                "选择一个会话，或在左侧项目目录内点击 + 新建会话",
+                                "选择一个会话，或在项目目录内点击 + 新建会话",
                                 id="pr_chat_renderer_placeholder",
                                 class_="nb-chat-placeholder",
                             ),
@@ -1532,11 +1960,16 @@ def build_app_ui(
                         ),
                         ui.div(
                             ui.div(
+                                ui.div(
+                                    id="pr-workbench-completions",
+                                    hidden=True,
+                                    class_="workbench-completions",
+                                ),
                                 ui.output_ui("pr_attachment_preview"),
                                 ui.input_submit_textarea(
                                     "pr_chat_draft",
                                     None,
-                                    placeholder="输入任务；输入 / 查看命令与技能…",
+                                    placeholder="输入任务；/ 查看命令，@ 引用文件，$ 提及技能…",
                                     rows=3,
                                     width="100%",
                                     submit_key="enter",
@@ -1545,26 +1978,22 @@ def build_app_ui(
                                 ),
                                 class_="chat-compose-card",
                             ),
-                            ui.div(
-                                id="pr-workbench-completions",
-                                hidden=True,
-                                class_="workbench-completions",
-                            ),
                             ui.div(id="pr-workbench-queue", role="status"),
                             class_="chat-compose-shell",
                         ),
                     ),
                     class_="chat-card",
                 ),
+                ui.output_ui("pr_skills_panel"),
                 lightbox,
                 class_="chat-workspace",
             ),
             class_="pr-main",
         ),
-        ui.output_ui("pr_settings_panel"),
-        ui.output_ui("pr_project_picker"),
         ft_context_menu,
         img_context_menu,
+        thread_context_menu,
+        confirm_modal,
         class_="pr-shell",
         data_side_mode="chat",
     )
@@ -1575,6 +2004,10 @@ def build_app_ui(
             _panel_dependency(),
             catalog_seed,
             shell,
+            ui.output_ui("pr_settings_panel"),
+            ui.output_ui("pr_project_picker"),
+            ui.output_ui("pr_branch_panel"),
+            ui.output_ui("pr_skill_doc_panel"),
             class_="pr-root",
         ),
         height="100dvh",

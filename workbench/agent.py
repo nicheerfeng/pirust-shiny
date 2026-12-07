@@ -47,6 +47,7 @@ from .data import (
     usage_of,
 )
 from .kernel import IDLE_SECONDS, MAX_PROCESSES, PiConnection, workspace_path
+from .skills import merge_command_catalog, project_skill_dirs
 
 PROVIDER = "pi-rust"
 
@@ -257,6 +258,7 @@ class PirustService:
         self._events = asyncio.Queue()
         prompt_content = system_prompt()
         prompt_file = sync_system_prompt_file(prompt_content)
+        skill_dirs = project_skill_dirs(str(self._cwd))
         conn = PiConnection.start(
             self._cwd,
             directory_path,
@@ -266,6 +268,7 @@ class PirustService:
             self._on_event,
             self._on_disconnect,
             system_prompt_file=prompt_file,
+            skill_dirs=skill_dirs,
         )
         self._prompt_content = prompt_content
         self.conn = conn
@@ -363,12 +366,30 @@ class PirustService:
         return await asyncio.to_thread(read_thread_messages, self._thread_row())
 
     async def commands(self) -> list[dict]:
-        if self.conn is None or self.conn.closed or self.conn.reader.done():
-            return []
-        result = await self.conn.request("get_commands", timeout=3)
-        return [
-            entry for entry in result.get("commands", []) if isinstance(entry, dict)
-        ]
+        cwd = str(self._cwd or self.settings.cwd or "")
+        runtime_cmds: list[dict] = []
+        if self.conn is not None and not self.conn.closed and not self.conn.reader.done():
+            with contextlib.suppress(RuntimeError, TimeoutError, ValueError):
+                result = await self.conn.request("get_commands", timeout=3)
+                runtime_cmds = [
+                    entry for entry in result.get("commands", []) if isinstance(entry, dict)
+                ]
+        return merge_command_catalog(runtime_cmds, cwd)
+
+    async def compact(self, instructions: str = "") -> dict[str, Any]:
+        conn = await self._connect()
+        fields: dict[str, Any] = {}
+        clean = str(instructions or "").strip()
+        if clean:
+            fields["customInstructions"] = clean
+        return await conn.request("compact", timeout=60, **fields)
+
+    async def reload_commands(self) -> list[dict]:
+        """技能注销/恢复或 /reload 后刷新运行器已加载技能并返回最新命令目录。"""
+        if self.conn is not None and not self.conn.closed and not self.conn.reader.done() and not self.busy:
+            with contextlib.suppress(RuntimeError, TimeoutError, ValueError):
+                await self.conn.request("prompt", message="/reload", timeout=10)
+        return await self.commands()
 
     # ── 回合 ──────────────────────────────────────────────────────────────────
 
@@ -393,12 +414,26 @@ class PirustService:
         self._thinking_text = ""
         self._turn = asyncio.get_running_loop().create_future()
         try:
-            await conn.request("prompt", message=prompt, images=images)
+            prompt_res = await conn.request("prompt", message=prompt, images=images)
+            handled_locally = (
+                isinstance(prompt_res, dict)
+                and prompt_res.get("agentInvoked", True) == False  # noqa: E712
+            )
             while True:
                 if self._turn.done():
                     break
                 try:
-                    event = await asyncio.wait_for(self._events.get(), timeout=0.25)
+                    event = (
+                        self._events.get_nowait()
+                        if handled_locally
+                        else await asyncio.wait_for(self._events.get(), timeout=0.25)
+                    )
+                except asyncio.QueueEmpty:
+                    if handled_locally:
+                        if not self._turn.done():
+                            self._turn.set_result(prompt_res)
+                        break
+                    continue
                 except TimeoutError:
                     continue
                 kind = event.get("type")
@@ -471,6 +506,14 @@ class PirustService:
                             "isError": bool(event.get("isError")),
                         },
                     )
+                elif kind == "command_output":
+                    output_text = str(event.get("text") or "").strip()
+                    if output_text:
+                        self._assistant_text = (
+                            f"{self._assistant_text}\n\n{output_text}"
+                            if self._assistant_text.strip()
+                            else output_text
+                        )
                 elif kind in {"auto_compaction_start", "compaction_start"}:
                     yield "event", {"kind": "progress", "line": "正在压缩上下文"}
                 elif kind == "auto_retry_start":
