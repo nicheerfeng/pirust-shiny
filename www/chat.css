@@ -124,17 +124,24 @@
 	height: 100%;
 	min-height: 0;
 	display: grid;
-	grid-template-columns: 312px minmax(0, 1fr);
+	grid-template-columns: 312px 10px minmax(0, 1fr);
+	grid-template-rows: minmax(0, 1fr);
+	grid-template-areas: "side grip main";
 	background: var(--td-bg);
 	overflow: hidden;
 	padding: 10px;
-	gap: 10px;
+	row-gap: 10px;
+	column-gap: 0;
 	box-sizing: border-box;
 }
+
+.pr-root .pr-shell > .pr-sidebar { grid-area: side; display: flex; }
+.pr-root .pr-shell > .pr-main { grid-area: main; }
 
 .pr-root .pr-shell[data-dock] {
 	--sidebar-track: min(var(--sidebar-width, 312px), 52%);
 	grid-template-columns: var(--sidebar-track) 10px minmax(0, 1fr);
+	grid-template-rows: minmax(0, 1fr);
 	grid-template-areas: "side grip main";
 	column-gap: 0;
 }
@@ -142,8 +149,6 @@
 	grid-template-columns: minmax(0, 1fr) 10px var(--sidebar-track);
 	grid-template-areas: "main grip side";
 }
-.pr-root .pr-shell[data-dock] > .pr-sidebar { grid-area: side; display: flex; }
-.pr-root .pr-shell[data-dock] > .pr-main { grid-area: main; }
 #pr_side_grip { grid-area: grip; position: relative; cursor: col-resize; touch-action: none; }
 #pr_side_grip::after,
 .pr-root .pr-split-handle::after {
@@ -165,7 +170,7 @@
 	#pr_side_grip::after, .pr-root .pr-split-handle::after { transition: opacity 120ms ease; }
 }
 .pr-root #pr_side_show { display: none; }
-.pr-root .pr-shell[data-folded="yes"] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "main"; }
+.pr-root .pr-shell[data-folded="yes"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); grid-template-areas: "main"; }
 .pr-root .pr-shell[data-folded="yes"] > .pr-sidebar,
 .pr-root .pr-shell[data-folded="yes"] > #pr_side_grip { display: none; }
 .pr-root .pr-shell[data-folded="yes"] #pr_side_show { display: inline-flex; }
@@ -2232,11 +2237,16 @@
 }
 
 @media (max-width: 900px) {
-	.pr-root .pr-shell {
-		grid-template-columns: 1fr;
+	.pr-root .pr-shell,
+	.pr-root .pr-shell[data-dock] {
+		grid-template-columns: minmax(0, 1fr);
+		grid-template-rows: minmax(0, 1fr);
+		grid-template-areas: "main";
 	}
 
-	.pr-root .pr-sidebar {
+	.pr-root .pr-shell > .pr-sidebar,
+	.pr-root .pr-shell[data-dock] > .pr-sidebar,
+	.pr-root #pr_side_grip {
 		display: none;
 	}
 

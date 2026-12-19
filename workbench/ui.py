@@ -2165,6 +2165,7 @@ def build_app_ui(
         confirm_modal,
         class_="pr-shell",
         data_side_mode="chat",
+        data_dock="left",
     )
 
     return ui.page_fillable(
