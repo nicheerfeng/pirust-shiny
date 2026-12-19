@@ -1649,10 +1649,6 @@ def build_skills_panel(
                 placeholder="筛选技能名称或描述…",
             ),
             filter_tabs,
-            ui.div(
-                "注销仅重命名为 .disabled 备份，不删除技能目录；恢复后立即可用。",
-                class_="skills-hint",
-            ),
             class_="skills-controls",
         ),
         ui.div(*cards, class_="skills-list"),
