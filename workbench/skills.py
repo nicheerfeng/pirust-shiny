@@ -126,6 +126,7 @@ def skill_scan_roots(cwd: str = "") -> list[tuple[str, str, Path]]:
         base = Path(clean_cwd)
         _add("project-pi", "项目 .pi", base / ".pi" / "skills")
         _add("project-agents", "项目 .agents", base / ".agents" / "skills")
+        _add("project-agent", "项目 .agent", base / ".agent" / "skills")
 
     _add("profile-pi", "工作台", PROFILE / "skills")
     _add("global-agents", "全局共享", Path.home() / ".agents" / "skills")
@@ -140,7 +141,9 @@ def project_skill_dirs(cwd: str = "") -> tuple[Path, ...]:
     clean_cwd = str(cwd or "").strip()
     if clean_cwd:
         base = Path(clean_cwd)
-        candidates.extend([base / ".pi" / "skills", base / ".agents" / "skills"])
+        candidates.extend(
+            [base / ".pi" / "skills", base / ".agents" / "skills", base / ".agent" / "skills"]
+        )
     candidates.append(Path.home() / ".pi" / "agent" / "skills")
     for folder in candidates:
         if folder.is_dir():

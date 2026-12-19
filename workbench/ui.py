@@ -1595,7 +1595,7 @@ def build_skills_panel(
         empty_msg = (
             "没有匹配的技能"
             if (kw or active_filter != "all")
-            else "未在项目 .pi/skills、工作台或 ~/.agents/skills 找到技能"
+            else "未在项目 .pi/.agent/.agents/skills、工作台或 ~/.agents/skills 找到技能"
         )
         cards = [ui.div(empty_msg, class_="skills-empty")]
 
