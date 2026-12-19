@@ -861,10 +861,22 @@
 	line-height: 1.7;
 }
 
+.pr-root .pr-shell[data-sidebar-state^="drawer-"] .chat-compose-shell {
+	padding: 6px 12px 12px;
+}
+
+.pr-root .pr-shell[data-sidebar-state^="drawer-"] .compose-toolbar {
+	flex-wrap: wrap;
+}
+
+.pr-root .pr-shell[data-sidebar-state^="drawer-"] .compose-toolbar .compose-context {
+	margin-left: 0;
+}
+
 @media (max-width: 900px) {
 	.pr-root .chat-compose-shell,
 	.pr-root .attachment-preview-row {
-		width: 94%;
+		width: 100%;
 	}
 	.pr-root .compose-toolbar {
 		flex-wrap: wrap;

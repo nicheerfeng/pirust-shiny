@@ -1155,107 +1155,288 @@
 		window.addEventListener("scroll", removeQuoteButton, true);
 	}
 
+	// 侧栏单一状态机（懒挂载安全）：统一管理停靠、左拖缩放/折叠与窄容器自适应抽屉。
+	function bindSidebarLayout() {
+		const STORAGE_KEY = "pr.sidebar.layout";
+		const NARROW_BREAKPOINT = 720;
+		const DEFAULT_WIDTH = 288;
+		const MIN_COMFORT_WIDTH = 200;
+		const MAX_WIDTH = 460;
+		const DRAG_VISUAL_MIN = 120;
+		const DRAG_FOLD_PREVIEW = 175;
+		const DRAG_FOLD_TRIGGER = 140;
+
+		let prefs = { side: "left", width: DEFAULT_WIDTH, folded: false };
+		try {
+			const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+			if (raw && typeof raw === "object") {
+				if (raw.side === "right") prefs.side = "right";
+				if (Number.isFinite(raw.width)) prefs.width = Math.round(raw.width);
+				if (typeof raw.folded === "boolean") prefs.folded = raw.folded;
+			}
+		} catch {
+			/* Storage may be unavailable. */
+		}
+		const savePrefs = () => {
+			try {
+				localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+			} catch {
+				/* Storage may be unavailable. */
+			}
+		};
+
+		let drawerOpen = false;
+		let gripDrag = null;
+		let observedRoot = null;
+		let resizeObs = null;
+		let observedShell = null;
+		let dockObs = null;
+		let mountObs = null;
+
+		const getShell = () => document.querySelector(".pr-root .pr-shell");
+		const maxWidthFor = (shell) =>
+			Math.min(MAX_WIDTH, Math.max(240, Math.floor((shell?.clientWidth || 720) * 0.52)));
+
+		// 计算当前唯一侧栏状态：docked / expanded / collapsed / drawer-closed / drawer-open。
+		function computeState(shell) {
+			if (shell.dataset.lifeAiDocked === "1") {
+				drawerOpen = false;
+				return "docked";
+			}
+			const root = shell.closest(".pr-root") || shell;
+			const w = Math.round(root.getBoundingClientRect().width || shell.clientWidth || 0);
+			if (w > 0 && w <= NARROW_BREAKPOINT) {
+				return drawerOpen ? "drawer-open" : "drawer-closed";
+			}
+			if (w > NARROW_BREAKPOINT) {
+				drawerOpen = false;
+			}
+			return prefs.folded ? "collapsed" : "expanded";
+		}
+
+		// 延迟绑定容器尺寸与停靠属性观察器，彻底兼容 Shiny insert_ui 懒加载。
+		function ensureObservers(shell) {
+			const root = shell.closest(".pr-root") || shell;
+			if (typeof ResizeObserver === "function" && observedRoot !== root) {
+				resizeObs?.disconnect();
+				observedRoot = root;
+				resizeObs = new ResizeObserver(() => syncSidebarLayout());
+				resizeObs.observe(root);
+			}
+			if (typeof MutationObserver === "function" && observedShell !== shell) {
+				dockObs?.disconnect();
+				observedShell = shell;
+				dockObs = new MutationObserver(() => syncSidebarLayout());
+				dockObs.observe(shell, {
+					attributes: true,
+					attributeFilter: ["data-life-ai-docked"],
+				});
+			}
+		}
+
+		// 将当前侧栏停靠方向、宽度与唯一状态同步到 DOM。
+		function syncSidebarLayout() {
+			const shell = getShell();
+			if (!shell) return;
+			ensureObservers(shell);
+			shell.dataset.dock = prefs.side === "right" ? "right" : "left";
+			if (!gripDrag) {
+				const safeW = Math.round(
+					Math.max(MIN_COMFORT_WIDTH, Math.min(maxWidthFor(shell), prefs.width || DEFAULT_WIDTH)),
+				);
+				shell.style.setProperty("--sidebar-width", `${safeW}px`);
+			}
+			const nextState = computeState(shell);
+			shell.dataset.sidebarState = nextState;
+			const posSelect = document.getElementById("pr_sidebar_position");
+			if (posSelect && posSelect.value !== shell.dataset.dock) {
+				posSelect.value = shell.dataset.dock;
+			}
+		}
+
+		// 结束中间分隔条拖拽并按最终位置提交缩放或自动折叠。
+		function endGripDrag(event = null, commit = false) {
+			if (!gripDrag || (event && gripDrag.pointerId !== event.pointerId)) return;
+			const { shell, grip, pointerId, startWidth, lastWidth } = gripDrag;
+			gripDrag = null;
+			grip.classList.remove("is-dragging");
+			shell.classList.remove("is-folding-preview");
+			document.body.style.userSelect = "";
+			document.body.style.cursor = "";
+			try {
+				if (grip.hasPointerCapture?.(pointerId)) grip.releasePointerCapture(pointerId);
+			} catch {
+				/* Ignore release error. */
+			}
+			if (commit) {
+				if (lastWidth < DRAG_FOLD_PREVIEW) {
+					prefs.folded = true;
+					prefs.width = Math.max(220, Math.round(startWidth));
+				} else {
+					prefs.folded = false;
+					prefs.width = Math.round(
+						Math.max(MIN_COMFORT_WIDTH, Math.min(maxWidthFor(shell), lastWidth)),
+					);
+				}
+				savePrefs();
+			}
+			syncSidebarLayout();
+		}
+
+		// 事件委托：展开/抽屉切换、遮罩收起与选会话后自动收起抽屉。
+		document.addEventListener("click", (event) => {
+			const shell = getShell();
+			if (!shell) return;
+			const state = shell.dataset.sidebarState || computeState(shell);
+			if (event.target.closest?.("#pr_side_show")) {
+				if (state === "drawer-closed") {
+					drawerOpen = true;
+				} else if (state === "drawer-open") {
+					drawerOpen = false;
+				} else if (state === "collapsed") {
+					prefs.folded = false;
+					savePrefs();
+				}
+				syncSidebarLayout();
+				return;
+			}
+			if (event.target.closest?.("#pr_drawer_backdrop")) {
+				if (drawerOpen) {
+					drawerOpen = false;
+					syncSidebarLayout();
+				}
+				return;
+			}
+			if (state === "drawer-open" && event.target.closest?.(".thread-main[data-thread-select]")) {
+				drawerOpen = false;
+				syncSidebarLayout();
+			}
+		});
+
+		// 事件委托：中间分隔条左拖缩窄/自动折叠、右拖展宽。
+		document.addEventListener("pointerdown", (event) => {
+			const grip = event.target.closest?.("#pr_side_grip");
+			if (!grip || !event.isPrimary || event.button !== 0) return;
+			const shell = grip.closest(".pr-shell");
+			if (!shell || shell.dataset.sidebarState !== "expanded") return;
+			const sidebar = shell.querySelector(":scope > .pr-sidebar");
+			if (!sidebar) return;
+			const startWidth = Math.round(sidebar.getBoundingClientRect().width) || DEFAULT_WIDTH;
+			gripDrag = {
+				shell,
+				grip,
+				pointerId: event.pointerId,
+				startX: event.clientX,
+				startWidth,
+				lastWidth: startWidth,
+				direction: shell.dataset.dock === "right" ? -1 : 1,
+			};
+			try {
+				grip.setPointerCapture(event.pointerId);
+			} catch {
+				/* Fall back to document listeners. */
+			}
+			grip.classList.add("is-dragging");
+			document.body.style.userSelect = "none";
+			document.body.style.cursor = "col-resize";
+			event.preventDefault();
+		});
+
+		document.addEventListener("pointermove", (event) => {
+			if (!gripDrag || gripDrag.pointerId !== event.pointerId) return;
+			const rawWidth = gripDrag.startWidth + gripDrag.direction * (event.clientX - gripDrag.startX);
+			if (rawWidth < DRAG_FOLD_TRIGGER) {
+				prefs.folded = true;
+				prefs.width = Math.max(220, Math.round(gripDrag.startWidth));
+				savePrefs();
+				endGripDrag(null, false);
+				return;
+			}
+			const maxW = maxWidthFor(gripDrag.shell);
+			const nextW = Math.round(Math.max(DRAG_VISUAL_MIN, Math.min(maxW, rawWidth)));
+			gripDrag.lastWidth = nextW;
+			gripDrag.shell.style.setProperty("--sidebar-width", `${nextW}px`);
+			gripDrag.shell.classList.toggle("is-folding-preview", nextW < DRAG_FOLD_PREVIEW);
+		});
+
+		document.addEventListener("pointerup", (event) => endGripDrag(event, true));
+		document.addEventListener("pointercancel", (event) => endGripDrag(event, false));
+		window.addEventListener("blur", () => endGripDrag(null, false));
+
+		// 键盘交互：窄抽屉下 Esc 仅关闭抽屉不关外层浮窗；分隔条聚焦支持方向键调宽/折叠。
+		document.addEventListener(
+			"keydown",
+			(event) => {
+				const shell = getShell();
+				if (!shell) return;
+				if (event.key === "Escape" && shell.dataset.sidebarState === "drawer-open") {
+					event.preventDefault();
+					event.stopImmediatePropagation();
+					drawerOpen = false;
+					syncSidebarLayout();
+					return;
+				}
+				if (event.target?.id === "pr_side_grip" && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+					if (shell.dataset.sidebarState !== "expanded") return;
+					event.preventDefault();
+					const dir = shell.dataset.dock === "right" ? -1 : 1;
+					const cur = shell.querySelector(":scope > .pr-sidebar")?.offsetWidth || prefs.width || DEFAULT_WIDTH;
+					const next = cur + dir * (event.key === "ArrowRight" ? 16 : -16);
+					if (next < DRAG_FOLD_TRIGGER) {
+						prefs.folded = true;
+						prefs.width = Math.max(220, Math.round(cur));
+					} else {
+						prefs.width = Math.round(Math.max(MIN_COMFORT_WIDTH, Math.min(maxWidthFor(shell), next)));
+					}
+					savePrefs();
+					syncSidebarLayout();
+				}
+			},
+			true,
+		);
+
+		// 设置面板左右停靠选项变更委托。
+		document.addEventListener("change", (event) => {
+			if (event.target?.id !== "pr_sidebar_position") return;
+			prefs.side = event.target.value === "right" ? "right" : "left";
+			savePrefs();
+			syncSidebarLayout();
+		});
+		if (window.jQuery) {
+			window.jQuery(document).on("shiny:value", (event) => {
+				if (event.target?.id === "pr_settings_panel") {
+					requestAnimationFrame(syncSidebarLayout);
+				}
+			});
+		}
+
+		// 若脚本执行时 .pr-shell 尚未插入（如 Shiny insert_ui），自动等待节点挂载后接管。
+		if (getShell()) {
+			syncSidebarLayout();
+		} else if (typeof MutationObserver === "function" && document.body) {
+			mountObs = new MutationObserver(() => {
+				if (!getShell()) return;
+				mountObs.disconnect();
+				mountObs = null;
+				syncSidebarLayout();
+			});
+			mountObs.observe(document.body, { childList: true, subtree: true });
+		}
+		document.addEventListener("life:mounted", (event) => {
+			if (!event?.detail || event.detail === "ai_agent") syncSidebarLayout();
+		});
+		window.addEventListener("resize", syncSidebarLayout);
+
+		window.PiRustAgent = {
+			...(window.PiRustAgent || {}),
+			syncSidebarLayout,
+		};
+	}
+
 	// 侧栏「对话 / 文件树」切换、目录树点击与右键复制路径、分栏拖拽与在线保存。
 	function bindFileTreeWorkspace(shiny) {
 		const SPLIT_STORAGE_KEY = "pr.workbench.splitPct";
-		const layout = document.querySelector(".pr-shell");
-		const grip = document.getElementById("pr_side_grip");
-		if (layout && grip && !grip.dataset.bound) {
-			grip.dataset.bound = "1";
-			const storageKey = "pr.sidebar.layout";
-			let prefs = {};
-			try { prefs = JSON.parse(localStorage.getItem(storageKey)) || {}; } catch {}
-			const save = () => { try { localStorage.setItem(storageKey, JSON.stringify(prefs)); } catch {} };
-			layout.dataset.dock = prefs.side === "right" ? "right" : "left";
-			layout.dataset.folded = (prefs.folded ?? false) ? "yes" : "no";
-			const prRoot = layout.closest(".pr-root");
-			const syncNarrow = () => {
-				if (layout.dataset.lifeAiDocked === "1") {
-					layout.dataset.narrow = "no";
-					delete layout.dataset.narrowOpen;
-					return;
-				}
-				const w = prRoot?.getBoundingClientRect().width || layout.clientWidth || window.innerWidth;
-				const isNarrow = w > 0 && w <= 720;
-				layout.dataset.narrow = isNarrow ? "yes" : "no";
-				if (!isNarrow) delete layout.dataset.narrowOpen;
-			};
-			syncNarrow();
-			if (typeof ResizeObserver === "function" && prRoot) {
-				new ResizeObserver(syncNarrow).observe(prRoot);
-			}
-			window.addEventListener("resize", syncNarrow);
-			const width = value => {
-				prefs.width = Math.round(Math.max(180, Math.min(layout.clientWidth * 0.52, value)));
-				layout.style.setProperty("--sidebar-width", `${prefs.width}px`);
-			};
-			if (Number.isFinite(prefs.width)) width(prefs.width);
-			const settingsHost = document.getElementById("pr_settings_panel");
-			if (settingsHost) {
-				const syncPosition = () => {
-					const select = settingsHost.querySelector("#pr_sidebar_position");
-					if (select) select.value = layout.dataset.dock;
-				};
-				new MutationObserver(syncPosition).observe(settingsHost, { childList: true, subtree: true });
-				syncPosition();
-				settingsHost.addEventListener("change", event => {
-					if (event.target.id !== "pr_sidebar_position") return;
-					layout.dataset.dock = prefs.side = event.target.value;
-					save();
-				});
-			}
-			document.addEventListener("click", event => {
-				if (event.target.closest("#pr_side_show, #pr_side_hide")) {
-					const wantsHide = !!event.target.closest("#pr_side_hide");
-					if (layout.dataset.narrow === "yes") {
-						if (wantsHide) delete layout.dataset.narrowOpen;
-						else layout.dataset.narrowOpen = "yes";
-						return;
-					}
-					prefs.folded = wantsHide;
-					layout.dataset.folded = prefs.folded ? "yes" : "no";
-					document.getElementById(prefs.folded ? "pr_side_show" : "pr_side_hide")?.focus();
-				} else if (layout.dataset.narrow === "yes" && layout.dataset.narrowOpen === "yes") {
-					// 窄窗抽屉展开时，点击主区或选中会话自动收起。
-					if (event.target.closest(".thread-main[data-thread-select]") || (!event.target.closest(".pr-sidebar") && event.target.closest(".pr-main"))) {
-						delete layout.dataset.narrowOpen;
-					}
-					return;
-				} else return;
-				save();
-			});
-			let origin, initial;
-			const direction = () => layout.dataset.dock === "right" ? -1 : 1;
-			grip.addEventListener("pointerdown", event => {
-				if (event.button !== 0 || layout.dataset.narrow === "yes") return;
-				origin = event.clientX;
-				initial = layout.querySelector(".pr-sidebar").offsetWidth;
-				grip.setPointerCapture(event.pointerId);
-				event.preventDefault();
-			});
-			grip.addEventListener("pointermove", event => {
-				if (!grip.hasPointerCapture(event.pointerId)) return;
-				const next = initial + direction() * (event.clientX - origin);
-				// 向外拖窄超过阈值（< 130px）自动折叠侧栏，并保留原舒适宽度供下次展开。
-				if (next < 130) {
-					prefs.folded = true;
-					prefs.width = Math.max(220, Math.round(initial));
-					layout.dataset.folded = "yes";
-					layout.style.setProperty("--sidebar-width", `${prefs.width}px`);
-					save();
-					try { grip.releasePointerCapture(event.pointerId); } catch {}
-					return;
-				}
-				width(next);
-			});
-			grip.addEventListener("lostpointercapture", save);
-			grip.addEventListener("keydown", event => {
-				if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
-				event.preventDefault();
-				width(layout.querySelector(".pr-sidebar").offsetWidth + direction() * (event.key === "ArrowRight" ? 16 : -16));
-				save();
-			});
-		}
+		bindSidebarLayout();
 		const clampSplit = (pct) => Math.min(72, Math.max(25, pct));
 
 		function applySavedSplit() {

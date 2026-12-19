@@ -1849,7 +1849,6 @@ def build_app_ui(
             data_pr_side_mode="files",
             aria_pressed="false",
         ),
-        ui.tags.button("⇤", type="button", id="pr_side_hide", class_="chat-head-action pr-side-hide-btn", title="折叠侧栏（也可向左拖动分隔条收起）", aria_label="折叠侧栏"),
         class_="pr-side-mode-bar",
         role="tablist",
         aria_label="侧栏视图切换",
@@ -2069,6 +2068,7 @@ def build_app_ui(
     )
 
     shell = ui.div(
+        ui.div(id="pr_drawer_backdrop", class_="pr-drawer-backdrop", aria_hidden="true"),
         ui.tags.aside(
             side_mode_bar,
             chat_side_pane,
@@ -2086,7 +2086,14 @@ def build_app_ui(
             ),
             class_="pr-sidebar",
         ),
-        ui.div(id="pr_side_grip", role="separator", tabindex="0", aria_orientation="vertical", aria_label="调整侧栏宽度", title="拖动调整侧栏宽度"),
+        ui.div(
+            id="pr_side_grip",
+            role="separator",
+            tabindex="0",
+            aria_orientation="vertical",
+            aria_label="调整或折叠侧栏",
+            title="拖动调整侧栏宽度，向左拖到底自动折叠",
+        ),
         ui.tags.main(
             ui.tags.section(
                 ui.output_ui("pr_workspace_files"),
@@ -2174,6 +2181,7 @@ def build_app_ui(
         class_="pr-shell",
         data_side_mode="chat",
         data_dock="left",
+        data_sidebar_state="expanded",
     )
 
     return ui.page_fillable(

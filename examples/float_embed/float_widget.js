@@ -54,6 +54,7 @@
 		}
 		overlay.hidden = true;
 		document.dispatchEvent(new CustomEvent("pr-float:close"));
+		window.PiRustAgent?.syncSidebarLayout?.();
 		window.dispatchEvent(new Event("resize"));
 	}
 
@@ -66,6 +67,8 @@
 		if (mount.querySelector(":scope > .pr-root")) {
 			overlay.hidden = false;
 			ensureDialogPosition();
+			window.PiRustAgent?.syncSidebarLayout?.();
+			requestAnimationFrame(() => window.PiRustAgent?.syncSidebarLayout?.());
 			return;
 		}
 		const selector = btn?.dataset.prFloatSource || ".pr-root";
@@ -77,6 +80,8 @@
 		mount.appendChild(root);
 		overlay.hidden = false;
 		ensureDialogPosition();
+		window.PiRustAgent?.syncSidebarLayout?.();
+		requestAnimationFrame(() => window.PiRustAgent?.syncSidebarLayout?.());
 		window.dispatchEvent(new Event("resize"));
 		root.querySelector("#pr_chat_draft")?.focus();
 	}
