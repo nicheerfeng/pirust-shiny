@@ -26,6 +26,8 @@ PROFILE = DATA / "profiles" / "default"
 SESSIONS = DATA / "sessions"
 ATTACHMENTS = DATA / "attachments"
 WORKSPACE = DATA / "workspace"
+BUILTIN_EXTENSIONS_DIR = ROOT / "extensions"
+USER_EXTENSIONS_DIR = DATA / "extensions"
 MODELS = PROFILE / "models.json"
 DEFAULTS = DATA / "settings.json"
 SYSTEM_PROMPT_FILE = PROFILE / "system-prompt.md"
@@ -92,7 +94,7 @@ ISOLATED_FLAGS = (
 
 
 def prepare() -> None:
-    for path in (PROFILE, SESSIONS, ATTACHMENTS, WORKSPACE):
+    for path in (PROFILE, SESSIONS, ATTACHMENTS, WORKSPACE, USER_EXTENSIONS_DIR):
         path.mkdir(parents=True, exist_ok=True)
 
 
@@ -246,9 +248,39 @@ _ENV_ALLOWLIST = {
 }
 
 
-def process_environment(directory: Path) -> dict[str, str]:
+_BLOCKED_EXTRA_ENV = {
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "PI_EXTENSION_RUNTIME",
+    "PI_NODE_PATH",
+}
+
+
+# 构建 pi-rust 子进程环境，仅按白名单透传宿主机变量与已启用扩展的安全配置。
+def process_environment(
+    directory: Path, extra_env: dict[str, str] | None = None
+) -> dict[str, str]:
     """给 pi-rust 子进程的最小环境，Windows 与 POSIX 通用。"""
     environment = {k: v for k, v in os.environ.items() if k.upper() in _ENV_ALLOWLIST}
+    if extra_env:
+        for key, value in extra_env.items():
+            clean_key = str(key or "").strip()
+            if not clean_key or clean_key.upper() in _BLOCKED_EXTRA_ENV:
+                continue
+            if value is None:
+                continue
+            clean_val = str(value).strip()
+            if clean_val and "\0" not in clean_val:
+                environment[clean_key] = clean_val
     environment.update(
         PI_CODING_AGENT_DIR=str(PROFILE),
         PI_CODING_AGENT_SESSION_DIR=str(directory),
@@ -384,7 +416,7 @@ class PiConnection:
         self.reader = asyncio.create_task(self.read())
         self.errors = asyncio.create_task(self.drain_errors())
 
-    # 仅将自定义提示词追加到默认内容，不替换运行器的内置规则。
+    # 仅将自定义提示词追加到默认内容，并显式挂载已启用技能目录与 QuickJS 扩展。
     @classmethod
     def start(
         cls,
@@ -398,6 +430,8 @@ class PiConnection:
         *,
         system_prompt_file: Path | None = None,
         skill_dirs: tuple[Path, ...] = (),
+        extensions: tuple[Path, ...] = (),
+        extra_env: dict[str, str] | None = None,
     ) -> PiConnection:
         args = [
             str(binary),
@@ -412,6 +446,9 @@ class PiConnection:
         for skill_dir in skill_dirs:
             if skill_dir.is_dir():
                 args.extend(["--skill", str(skill_dir)])
+        for ext_path in extensions:
+            if ext_path.is_file():
+                args.extend(["-e", str(ext_path)])
         args.extend(
             ["--session", str(session_file)]
             if session_file
@@ -423,7 +460,7 @@ class PiConnection:
             process = subprocess.Popen(
                 args,
                 cwd=cwd,
-                env=process_environment(directory),
+                env=process_environment(directory, extra_env=extra_env),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

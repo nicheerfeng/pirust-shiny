@@ -378,6 +378,20 @@
 			window.PiRustAgent?.submitDraft?.();
 		}
 
+		// 移除 bslib input_submit_textarea 自带提交绑定，统一由 PiRustAgent.submitDraft 负责发送与回执清框。
+		function detachBslibSubmitBinding() {
+			if (!window.jQuery) return;
+			window.jQuery("#pr_chat_draft, #pr_chat_compose_action").off(".textSubmitInputBinding");
+		}
+		detachBslibSubmitBinding();
+		if (window.jQuery) {
+			window.jQuery(document).on("shiny:bound.prDraftGuard", (ev) => {
+				if (ev?.target?.id === "pr_chat_draft" || ev?.target?.querySelector?.("#pr_chat_draft")) {
+					detachBslibSubmitBinding();
+				}
+			});
+		}
+
 		document.addEventListener(
 			"keydown",
 			(e) => {
@@ -392,6 +406,7 @@
 					var comp = document.getElementById("pr-workbench-completions");
 					if (comp && !comp.hidden) return;
 					e.preventDefault();
+					e.stopPropagation();
 					submitDraft();
 				}
 			},
@@ -401,13 +416,14 @@
 		document.addEventListener(
 			"click",
 			(e) => {
-				if (e.target.closest?.("#pr_chat_compose_action")) {
-					var btn = document.getElementById("pr_chat_compose_action");
-					if (btn && btn.dataset.generating === "1") return;
-					submitDraft();
-				}
+				var btn = e.target.closest?.("#pr_chat_compose_action");
+				if (!btn) return;
+				if (btn.dataset.generating === "1") return;
+				e.preventDefault();
+				e.stopPropagation();
+				submitDraft();
 			},
-			false,
+			true,
 		);
 
 		// ── 侧栏线程交互：220ms 单击防抖选定、双击/F2 行内重命名、右键菜单 ──────

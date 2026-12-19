@@ -991,6 +991,158 @@ def provider_cards(providers: dict, expanded: str = "") -> Any:
     )
 
 
+# 渲染「扩展」设置页：内置扩展（含专用表单）+ 自动扫描的用户扩展通用卡片。
+def extensions_section(extensions: list[dict], custom_dir: str = "") -> Any:
+    cards: list[Any] = []
+    for item in extensions:
+        ext_id = str(item.get("id") or "")
+        enabled = bool(item.get("enabled"))
+        source = str(item.get("source") or "custom")
+        tools = list(item.get("tools") or [])
+        fields = list(item.get("fields") or [])
+        env_map = item.get("env") if isinstance(item.get("env"), dict) else {}
+
+        badge_text = "内置" if source == "builtin" else "自定义"
+        badge_cls = "ext-badge is-builtin" if source == "builtin" else "ext-badge is-custom"
+
+        toggle_control = ui.tags.label(
+            ui.tags.input(
+                type="checkbox",
+                checked="checked" if enabled else None,
+                **{"data-pr-ext-enabled": "1", "aria-label": f"启用 {item.get('title') or ext_id}"},
+            ),
+            ui.tags.span(class_="ext-switch-track"),
+            ui.tags.span("已启用" if enabled else "已停用", class_="ext-switch-text"),
+            class_="ext-switch",
+        )
+
+        head = ui.div(
+            ui.div(
+                ui.div(
+                    ui.tags.span(str(item.get("title") or ext_id), class_="ext-card-title"),
+                    ui.tags.span(badge_text, class_=badge_cls),
+                    class_="ext-card-title-row",
+                ),
+                ui.tags.p(str(item.get("description") or ""), class_="ext-card-desc"),
+                class_="ext-card-meta",
+            ),
+            toggle_control,
+            class_="ext-card-head",
+        )
+
+        tools_row = (
+            ui.div(
+                *[ui.tags.span(tool_name, class_="ext-tool-chip") for tool_name in tools],
+                class_="ext-tools",
+            )
+            if tools
+            else None
+        )
+
+        if fields:
+            field_nodes: list[Any] = []
+            for f in fields:
+                fkey = str(f.get("key") or "")
+                flabel = str(f.get("label") or fkey)
+                is_secret = bool(f.get("secret", True))
+                val = str(env_map.get(fkey) or "")
+                placeholder = str(f.get("placeholder") or "")
+                hint = str(f.get("hint") or "")
+                input_el = ui.tags.input(
+                    type="password" if is_secret else "text",
+                    value=val,
+                    placeholder=placeholder,
+                    autocomplete="off",
+                    spellcheck="false",
+                    class_="form-control ext-field-input",
+                    **{"data-pr-ext-env-key": fkey},
+                )
+                control = (
+                    ui.div(
+                        input_el,
+                        ui.tags.button(
+                            pr_icon("eye"),
+                            type="button",
+                            class_="wbtn wbtn-ghost ext-secret-toggle",
+                            title="显示/隐藏密钥",
+                            aria_label="显示或隐藏密钥",
+                            aria_pressed="false",
+                            **{"data-pr-ext-op": "toggle-secret"},
+                        ),
+                        class_="ext-secret-row",
+                    )
+                    if is_secret
+                    else input_el
+                )
+                field_nodes.append(
+                    settings_row(
+                        flabel,
+                        control,
+                        description=hint or None,
+                    )
+                )
+            body_el = ui.div(*field_nodes, class_="ext-fields")
+        else:
+            env_json_text = json.dumps(env_map, ensure_ascii=False, indent=2) if env_map else "{}"
+            body_el = ui.div(
+                settings_row(
+                    "环境变量 JSON",
+                    ui.tags.textarea(
+                        env_json_text,
+                        rows=3,
+                        spellcheck="false",
+                        class_="form-control ext-json-box",
+                        placeholder='{"MY_API_KEY": "..."}',
+                        **{"data-pr-ext-env-json": "1"},
+                    ),
+                    description=f"文件路径：{item.get('path') or ''}",
+                ),
+                class_="ext-fields",
+            )
+
+        footer = ui.div(
+            ui.tags.button(
+                localized("保存扩展配置", "Save extension", "儲存擴充設定"),
+                type="button",
+                class_="wbtn wbtn-primary",
+                **{"data-pr-ext-op": "save"},
+            ),
+            class_="settings-card-actions",
+        )
+
+        cards.append(
+            ui.div(
+                head,
+                tools_row,
+                body_el,
+                footer,
+                class_="settings-card ext-card",
+                **{"data-pr-ext-card": "1", "data-pr-ext-id": ext_id},
+            )
+        )
+
+    dir_note = (
+        ui.div(
+            ui.tags.span("自定义扩展目录：", class_="ext-dir-label"),
+            ui.tags.code(custom_dir, class_="settings-mono"),
+            ui.tags.span("（放入 .ts / .js 文件后重新打开设置即可自动识别；修改后将在下一轮对话自动生效）", class_="ext-dir-hint"),
+            class_="ext-dir-note",
+        )
+        if custom_dir
+        else None
+    )
+
+    return ui.div(
+        ui.div(
+            ui.tags.h3(localized("扩展插件", "Extensions", "擴充外掛"), class_="settings-block-title mb-0"),
+            dir_note,
+            *cards,
+            class_="settings-block",
+        ),
+        class_="settings-stack ext-list",
+    )
+
+
 # 通用页合并工作空间根目录、运行器与外观，保存提示单独更新以保留输入。
 def build_settings(
     *,
@@ -1004,10 +1156,14 @@ def build_settings(
     appearance: dict[str, str] | None = None,
     system_prompt: str = "",
     service_root_value: str = "",
+    extensions: list[dict] | None = None,
+    extensions_dir: str = "",
 ) -> Any:
     appearance = appearance or {}
     active = " active" if open else ""
-    active_section = section if section in {"general", "models", "prompts"} else "general"
+    active_section = (
+        section if section in {"general", "models", "extensions", "prompts"} else "general"
+    )
     runner_options = {"": "自动（按当前系统）"}
     settings_select_width = "min(260px, 40vw)"
     for item in runners:
@@ -1184,16 +1340,23 @@ def build_settings(
             for name, label in (
                 ("general", localized("通用", "General", "通用")),
                 ("models", localized("模型", "Models", "模型")),
+                ("extensions", localized("扩展", "Extensions", "擴充")),
                 ("prompts", localized("系统提示词", "System Prompt", "系統提示詞")),
             )
         ],
         class_="settings-rail",
     )
 
+    extensions_body = extensions_section(extensions or [], extensions_dir)
     panes = [
         ui.div(body, class_="settings-pane", data_settings_page=name,
                **({"hidden": True} if name != active_section else {}))
-        for name, body in (("general", general_body), ("models", ui.output_ui("pr_settings_models")), ("prompts", prompts_body))
+        for name, body in (
+            ("general", general_body),
+            ("models", ui.output_ui("pr_settings_models")),
+            ("extensions", extensions_body),
+            ("prompts", prompts_body),
+        )
     ]
 
     return ui.div(

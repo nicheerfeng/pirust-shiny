@@ -19,6 +19,7 @@ from .config import (
     delete_provider,
     describe_platform,
     discover_runners,
+    extensions_catalog,
     is_in_service_root,
     project_paths,
     providers,
@@ -26,6 +27,7 @@ from .config import (
     reorder_projects,
     resolve_binary,
     runner_choice,
+    save_extension_config,
     save_general_settings,
     save_service_root,
     save_system_prompt,
@@ -37,6 +39,7 @@ from .config import (
     save_provider as write_provider,
 )
 from .kernel import (
+    USER_EXTENSIONS_DIR,
     active_service_root,
     browse_start,
     create_directory,
@@ -379,6 +382,26 @@ def register_settings(wb: Workbench) -> None:
             service_root_path=service_root(),
         )
 
+    # 保存单个扩展的启用状态与环境变量，并在下一回合自动重建运行器进程生效。
+    @reactive.effect
+    @reactive.event(input.pr_extension_save)
+    def update_extension_settings() -> None:
+        payload = input.pr_extension_save()
+        if not isinstance(payload, dict) or not wb.settings_open.get():
+            return
+        ext_id = str(payload.get("id") or "").strip()
+        enabled = bool(payload.get("enabled"))
+        raw_env = payload.get("env")
+        env = dict(raw_env) if isinstance(raw_env, dict) else {}
+        try:
+            saved = save_extension_config(ext_id, enabled=enabled, env=env)
+        except (ValueError, OSError) as exc:
+            wb.settings_status.set(f"扩展保存失败：{exc}")
+            return
+        wb.settings_revision.set(wb.settings_revision.get() + 1)
+        state_text = "已启用" if saved["enabled"] else "已停用"
+        wb.settings_status.set(f"扩展「{saved['title']}」{state_text}，将在下一回合自动生效")
+
     # 保存正文即启用自动追加，清空则恢复运行器默认。
     @reactive.effect
     @reactive.event(input.pr_save_system_prompt)
@@ -446,4 +469,6 @@ def register_settings(wb: Workbench) -> None:
             appearance=appearance(),
             system_prompt=system_prompt(),
             service_root_value=service_root(),
+            extensions=extensions_catalog(),
+            extensions_dir=str(USER_EXTENSIONS_DIR),
         )

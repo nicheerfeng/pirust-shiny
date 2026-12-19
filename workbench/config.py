@@ -6,20 +6,25 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import platform
+import re
 from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .kernel import (
     BIN_ROOT,
+    BUILTIN_EXTENSIONS_DIR,
     DEFAULT_CWD,
     DEFAULTS,
     MODEL_PROTOCOLS,
     MODELS,
     SYSTEM_BINARY_DIRS,
     SYSTEM_PROMPT_FILE,
+    USER_EXTENSIONS_DIR,
     VERSION,
     WORKSPACE,
     active_service_root,
@@ -763,6 +768,229 @@ def save_system_prompt(content: str) -> None:
     settings["systemPrompt"] = {"content": text}
     sync_system_prompt_file(text)
     save_object(DEFAULTS, settings)
+
+
+# ── 扩展插件配置与自动发现 ────────────────────────────────────────────────────
+
+_EXT_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_EXT_ALLOWED_SUFFIXES = {".ts", ".js", ".mjs"}
+_EXT_BLOCKED_ENV_KEYS = {
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "PI_EXTENSION_RUNTIME",
+    "PI_NODE_PATH",
+}
+
+BUILTIN_EXTENSIONS: tuple[dict, ...] = (
+    {
+        "id": "web-search",
+        "title": "Web Search（联网搜索）",
+        "description": "支持 AnySearch 主力搜索与正文提取、百度网页/学术搜索，以及无 Key 的 Bing RSS 兜底搜索。",
+        "file": "web-search.ts",
+        "default_enabled": True,
+        "tools": (
+            "web_search",
+            "web_fetch",
+            "baidu_academic_search",
+            "batch_search",
+            "multi_search",
+            "list_search_domains",
+        ),
+        "fields": (
+            {
+                "key": "ANYSEARCH_API_KEY",
+                "label": "AnySearch API Key",
+                "secret": True,
+                "placeholder": "留空时 web_search 自动降级为 Bing RSS 兜底搜索",
+                "hint": "配置后优先使用 AnySearch 通用/垂直检索与正文提取。",
+            },
+            {
+                "key": "BAIDU_API_KEY",
+                "label": "百度千帆 API Key",
+                "secret": True,
+                "placeholder": "用于 baidu_academic_search（百度网页与学术检索）",
+                "hint": "填写百度千帆 AppBuilder Bearer Key。",
+            },
+        ),
+    },
+)
+
+
+def _saved_extensions_map() -> dict[str, dict]:
+    raw = _document(DEFAULTS).get("extensions")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for ext_id, entry in raw.items():
+        if isinstance(ext_id, str) and isinstance(entry, dict):
+            out[ext_id] = entry
+    return out
+
+
+def _normalize_ext_env(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            raise ValueError("环境变量名必须是字符串")
+        key = k.strip()
+        if not key:
+            continue
+        if not _EXT_ENV_KEY_RE.match(key):
+            raise ValueError(f"非法环境变量名：{key}")
+        if key.upper() in _EXT_BLOCKED_ENV_KEYS:
+            raise ValueError(f"不允许覆盖受保护系统环境变量：{key}")
+        if v is None:
+            continue
+        if isinstance(v, (dict, list)):
+            raise ValueError(f"环境变量 {key} 的值必须是字符串")
+        val = str(v).strip()
+        if "\0" in val or "\n" in val or "\r" in val:
+            raise ValueError(f"环境变量 {key} 不能包含换行或空字符")
+        if val:
+            cleaned[key] = val
+    return cleaned
+
+
+# 汇总内置扩展与用户扩展目录中的全部插件，并合并 settings.json 的启用状态与环境变量。
+def extensions_catalog() -> list[dict]:
+    saved = _saved_extensions_map()
+    items: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for spec in BUILTIN_EXTENSIONS:
+        ext_id = str(spec["id"])
+        seen_ids.add(ext_id)
+        path = (BUILTIN_EXTENSIONS_DIR / spec["file"]).resolve()
+        stored = saved.get(ext_id, {})
+        enabled = (
+            bool(stored["enabled"])
+            if "enabled" in stored
+            else bool(spec.get("default_enabled", False))
+        )
+        raw_env = stored.get("env") if isinstance(stored.get("env"), dict) else {}
+        env_map = {
+            str(k).strip(): str(v).strip()
+            for k, v in raw_env.items()
+            if isinstance(k, str) and k.strip() and v is not None and str(v).strip()
+        }
+        items.append(
+            {
+                "id": ext_id,
+                "title": spec["title"],
+                "description": spec["description"],
+                "source": "builtin",
+                "path": str(path),
+                "exists": path.is_file(),
+                "enabled": enabled and path.is_file(),
+                "tools": list(spec.get("tools", ())),
+                "fields": [dict(f) for f in spec.get("fields", ())],
+                "env": env_map,
+            }
+        )
+
+    if USER_EXTENSIONS_DIR.is_dir():
+        for entry in sorted(USER_EXTENSIONS_DIR.iterdir(), key=lambda p: p.name.casefold()):
+            if not entry.is_file():
+                continue
+            if entry.name.startswith((".", "_")):
+                continue
+            if entry.suffix.lower() not in _EXT_ALLOWED_SUFFIXES:
+                continue
+            ext_id = f"custom:{entry.stem}"
+            if ext_id in seen_ids:
+                ext_id = f"custom:{entry.name}"
+            if ext_id in seen_ids:
+                continue
+            seen_ids.add(ext_id)
+            stored = saved.get(ext_id, {})
+            enabled = bool(stored.get("enabled", False))
+            raw_env = stored.get("env") if isinstance(stored.get("env"), dict) else {}
+            env_map = {
+                str(k).strip(): str(v).strip()
+                for k, v in raw_env.items()
+                if isinstance(k, str) and k.strip() and v is not None and str(v).strip()
+            }
+            items.append(
+                {
+                    "id": ext_id,
+                    "title": entry.name,
+                    "description": f"自定义扩展文件（{entry.name}）",
+                    "source": "custom",
+                    "path": str(entry.resolve()),
+                    "exists": True,
+                    "enabled": enabled,
+                    "tools": [],
+                    "fields": [],
+                    "env": env_map,
+                }
+            )
+    return items
+
+
+# 返回当前全部已启用扩展的文件路径、合并环境变量及配置指纹（用于会话按需热重建）。
+def active_extensions_runtime() -> tuple[tuple[Path, ...], dict[str, str], str]:
+    paths: list[Path] = []
+    merged_env: dict[str, str] = {}
+    digest_items: list[dict] = []
+    for item in extensions_catalog():
+        if not item["enabled"] or not item["exists"]:
+            continue
+        p = Path(item["path"])
+        paths.append(p)
+        env = item.get("env") or {}
+        for k, v in env.items():
+            if k.upper() not in _EXT_BLOCKED_ENV_KEYS and v:
+                merged_env[k] = v
+        digest_items.append(
+            {
+                "id": item["id"],
+                "path": str(p),
+                "mtime": _stamp(p),
+                "env": sorted(env.items()),
+            }
+        )
+    raw = json.dumps(digest_items, ensure_ascii=False, sort_keys=True)
+    fingerprint = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return tuple(paths), merged_env, fingerprint
+
+
+# 校验并持久化单个扩展的启用状态与环境变量到 settings.json。
+def save_extension_config(
+    ext_id: str,
+    *,
+    enabled: bool,
+    env: dict[str, str] | None = None,
+) -> dict:
+    target_id = str(ext_id or "").strip()
+    catalog = extensions_catalog()
+    matched = next((item for item in catalog if item["id"] == target_id), None)
+    if matched is None:
+        raise ValueError(f"扩展不存在：{target_id}")
+    if enabled and not matched["exists"]:
+        raise ValueError(f"扩展文件缺失：{matched['path']}")
+    cleaned_env = _normalize_ext_env(env if env is not None else matched.get("env", {}))
+    settings = deepcopy(_document(DEFAULTS))
+    ext_map = settings.get("extensions")
+    if not isinstance(ext_map, dict):
+        ext_map = {}
+    ext_map[target_id] = {
+        "enabled": bool(enabled),
+        "env": cleaned_env,
+    }
+    settings["extensions"] = ext_map
+    save_object(DEFAULTS, settings)
+    return next(item for item in extensions_catalog() if item["id"] == target_id)
 
 
 def project_paths() -> list[str]:

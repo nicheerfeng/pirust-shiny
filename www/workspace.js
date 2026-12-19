@@ -444,6 +444,81 @@
 			}
 		});
 
+		// 收集单张扩展卡片的启用状态与环境变量，校验通过后回传后端保存。
+		const submitExtensionCard = (card) => {
+			if (!card) return;
+			const id = card.dataset.prExtId || "";
+			if (!id) return;
+			const enabled = Boolean(card.querySelector("[data-pr-ext-enabled]")?.checked);
+			const env = {};
+			const jsonBox = card.querySelector("[data-pr-ext-env-json]");
+			if (jsonBox) {
+				const raw = (jsonBox.value || "").trim();
+				if (raw) {
+					try {
+						const parsed = JSON.parse(raw);
+						if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+							throw new Error("必须是 JSON 对象");
+						}
+						jsonBox.classList.remove("is-invalid");
+						for (const [k, v] of Object.entries(parsed)) {
+							if (v !== null && v !== undefined && String(v).trim()) {
+								env[k] = String(v).trim();
+							}
+						}
+					} catch {
+						jsonBox.classList.add("is-invalid");
+						jsonBox.focus();
+						return;
+					}
+				} else {
+					jsonBox.classList.remove("is-invalid");
+				}
+			} else {
+				for (const field of card.querySelectorAll("[data-pr-ext-env-key]")) {
+					const keyName = field.dataset.prExtEnvKey || "";
+					const val = (field.value || "").trim();
+					if (keyName && val) env[keyName] = val;
+				}
+			}
+			shiny.setInputValue(
+				"pr_extension_save",
+				{ id, enabled, env },
+				{ priority: "event" },
+			);
+		};
+
+		document.addEventListener("click", (event) => {
+			const extBtn = event.target.closest?.(".pr-root [data-pr-ext-op]");
+			if (extBtn) {
+				const op = extBtn.dataset.prExtOp;
+				const card = extBtn.closest("[data-pr-ext-card]");
+				if (op === "toggle-secret") {
+					const row = extBtn.closest(".ext-secret-row");
+					const inputEl = row?.querySelector("input");
+					if (inputEl) {
+						const reveal = inputEl.type === "password";
+						inputEl.type = reveal ? "text" : "password";
+						extBtn.setAttribute("aria-pressed", String(reveal));
+					}
+					return;
+				}
+				if (op === "save" && card) {
+					submitExtensionCard(card);
+					return;
+				}
+			}
+		});
+
+		document.addEventListener("change", (event) => {
+			const toggle = event.target?.closest?.(".pr-root [data-pr-ext-enabled]");
+			if (!toggle) return;
+			const card = toggle.closest("[data-pr-ext-card]");
+			const label = toggle.closest(".ext-switch")?.querySelector(".ext-switch-text");
+			if (label) label.textContent = toggle.checked ? "已启用" : "已停用";
+			if (card) submitExtensionCard(card);
+		});
+
 		if (!window.jQuery) return;
 		window.jQuery(document).on("shiny:value", (event) => {
 			const host = event.target;
@@ -767,10 +842,13 @@
 		});
 		shiny.addCustomMessageHandler("pr_draft", (message) => {
 			if (key !== message.key) {
-				save(key, field()?.value || "");
+				const currentText = field()?.value || "";
+				const hadKey = Boolean(key);
+				if (hadKey) save(key, currentText);
 				key = message.key;
 				composerSkillBindings = {};
-				setText(restore(key));
+				const saved = restore(key);
+				setText(hadKey ? saved : (saved || currentText));
 				close();
 				syncComposerHighlight();
 			}

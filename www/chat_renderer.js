@@ -462,10 +462,14 @@
 			textarea.style.height = Math.min(textarea.scrollHeight, 148) + "px";
 			window.PiRustAgent?.syncComposerHighlight?.();
 		};
-		textarea.addEventListener("input", () => {
+		const refreshUi = () => {
 			sync();
 			requestAnimationFrame(syncComposeUi);
-		});
+		};
+		textarea.addEventListener("input", refreshUi);
+		textarea.addEventListener("compositionupdate", refreshUi);
+		textarea.addEventListener("compositionend", refreshUi);
+		textarea.addEventListener("change", refreshUi);
 		sync();
 	}
 	function syncComposeUi() {
@@ -475,6 +479,11 @@
 			composeState.buttonId || "pr_chat_compose_action",
 		);
 		if (!button) return;
+		// 解绑 bslib 默认 submit-textarea 的清框点击与无保护 Enter，避免在 submitDraft 前吞掉手机端输入。
+		if (window.jQuery) {
+			if (textarea) window.jQuery(textarea).off(".textSubmitInputBinding");
+			window.jQuery(button).off(".textSubmitInputBinding");
+		}
 		if (button.dataset.stopBound !== "1") {
 			button.dataset.stopBound = "1";
 			button.addEventListener(
@@ -506,11 +515,15 @@
 		);
 		const waiting = !!composeState.waiting;
 		const generating = !!composeState.generating;
-		button.disabled = waiting
+		const isDisabled = waiting
 			? true
 			: generating
 				? !composeState.connected
 				: !(ready && hasDraft);
+		button.disabled = isDisabled;
+		button.setAttribute("aria-disabled", String(isDisabled));
+		if (isDisabled) button.setAttribute("tabindex", "-1");
+		else button.removeAttribute("tabindex");
 		button.dataset.waiting = waiting ? "1" : "0";
 		button.dataset.generating = generating ? "1" : "0";
 		button.className = waiting

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    active_extensions_runtime,
     binary_problem,
     catalog_options,
     public_catalog,
@@ -110,6 +111,7 @@ class PirustService:
         self.conn: PiConnection | None = None
         self._connect_lock = asyncio.Lock()
         self._prompt_content = ""
+        self._extensions_fingerprint = ""
         self.thread: Thread | None = None
         self.catalog: list[dict] = []
         self.levels: list[str] = []
@@ -241,10 +243,18 @@ class PirustService:
         async with self._connect_lock:
             return await self._connect_locked(reload_prompt)
 
-    # 新启动直接加载，已有连接仅在下一回合开始前按需重连。
+    # 新启动直接加载，已有连接在系统提示词或扩展配置变更时于下一回合前自动重连。
     async def _connect_locked(self, reload_prompt: bool) -> PiConnection:
+        ext_paths, ext_env, ext_fp = active_extensions_runtime()
         if self.conn is not None and not self.conn.reader.done():
-            if not reload_prompt or self.busy or self._prompt_content == system_prompt():
+            if (
+                not reload_prompt
+                or self.busy
+                or (
+                    self._prompt_content == system_prompt()
+                    and self._extensions_fingerprint == ext_fp
+                )
+            ):
                 return self.conn
             await self.disconnect()
         problem = binary_problem()
@@ -269,8 +279,11 @@ class PirustService:
             self._on_disconnect,
             system_prompt_file=prompt_file,
             skill_dirs=skill_dirs,
+            extensions=ext_paths,
+            extra_env=ext_env,
         )
         self._prompt_content = prompt_content
+        self._extensions_fingerprint = ext_fp
         self.conn = conn
         state = await conn.request("get_state", timeout=30)
         if state.get("sessionId") != thread.id:
