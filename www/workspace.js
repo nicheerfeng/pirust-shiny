@@ -766,7 +766,11 @@
 				if (item === tab) item.setAttribute("aria-current", "page");
 				else item.removeAttribute("aria-current");
 			}
-			for (const page of panel.querySelectorAll("[data-settings-page]")) page.hidden = page.dataset.settingsPage !== section;
+			for (const page of panel.querySelectorAll("[data-settings-page]")) {
+				const show = page.dataset.settingsPage === section;
+				page.hidden = !show;
+				if (show && window.jQuery) window.jQuery(page).trigger("shown");
+			}
 			shiny.setInputValue("pr_settings_section", section, { priority: "event" });
 		});
 		let language = "zh-Hans";

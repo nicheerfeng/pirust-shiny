@@ -446,10 +446,12 @@ def register_settings(wb: Workbench) -> None:
     def pr_settings_status() -> str:
         return wb.settings_status.get()
 
-    # 按当前设置页与服务商状态渲染面板。
-    @output
+    # 按当前设置页与服务商状态渲染面板；模型页在默认隐藏时也保持活跃，避免切换 Tab 空白。
+    @output(suspend_when_hidden=False)
     @render.ui
     def pr_settings_models() -> Any:
+        if not wb.settings_open.get():
+            return None
         wb.settings_revision.get()
         return provider_cards(providers(), wb.expanded_provider)
 
