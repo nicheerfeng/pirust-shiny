@@ -561,11 +561,12 @@ class Workbench:
             )
             service = self.service(sid)
             image_paths = [a["path"] for a in attachments if a.get("kind") == "image"]
-            file_paths = [a["path"] for a in attachments if a.get("kind") != "image"]
+            file_items = [a for a in attachments if a.get("kind") != "image"]
             prompt = text
-            if file_paths:
+            if file_items:
                 prompt += "\n\n本轮上传的文件（按需读取）：\n" + "\n".join(
-                    f"- {p}" for p in file_paths
+                    f"- {a.get('name') or Path(str(a['path'])).name}: {a['path']}"
+                    for a in file_items
                 )
             answer_parts: list[str] = []
             tool_started: dict[str, float] = {}

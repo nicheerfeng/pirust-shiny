@@ -880,8 +880,48 @@ def validate_attachment(path: Path, suffix: str) -> bool:
     return bool(image_kind)
 
 
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+# 清洗上传文件名，保留中文、字母、数字与常用标点，拦截路径穿越与非法字符。
+def _safe_upload_parts(raw_name: str) -> tuple[str, str]:
+    base = str(raw_name or "file").replace("\\", "/").split("/")[-1]
+    parsed = Path(base)
+    suffix = "".join(c for c in parsed.suffix.lower() if c.isalnum() or c == ".")[:20]
+    stem = parsed.stem if suffix else base
+    # 替换控制字符及 Windows/POSIX 危险字符，折叠多余空格与首尾点号。
+    cleaned = "".join(
+        "_" if (ord(c) < 32 or ord(c) == 127 or c in '<>:"/\\|?*') else c
+        for c in stem
+    )
+    cleaned = " ".join(cleaned.replace("..", "_").split()).strip(" ._")
+    if not cleaned:
+        cleaned = "file"
+    if cleaned.upper() in _WIN_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned[:120], suffix
+
+
+# 在目录内分配不冲突的可读文件名（同名依次递增 _1、_2...）。
+def _unique_upload_dest(target_dir: Path, stem: str, suffix: str) -> Path:
+    cand = target_dir / f"{stem}{suffix}"
+    if not cand.exists():
+        return cand
+    for idx in range(1, 10000):
+        cand = target_dir / f"{stem}_{idx}{suffix}"
+        if not cand.exists():
+            return cand
+    return target_dir / f"{stem}_{uuid4().hex[:8]}{suffix}"
+
+
 def store_uploads(thread_key: str, uploads: list[dict]) -> list[dict]:
-    """把浏览器上传的临时文件落盘到该会话的附件目录。"""
+    """把浏览器上传的临时文件落盘到该会话的附件目录（保留可读原名，同名自动递增 _1/_2）。"""
     safe_key = (
         "".join(c if c.isalnum() or c in "-_" else "_" for c in thread_key)[:80]
         or "thread"
@@ -891,10 +931,10 @@ def store_uploads(thread_key: str, uploads: list[dict]) -> list[dict]:
     out: list[dict] = []
     for upload in uploads:
         source = Path(upload["datapath"])
-        name = Path(str(upload.get("name") or "file")).name[:200]
-        suffix = Path(name).suffix.lower()
+        name = Path(str(upload.get("name") or "file").replace("\\", "/")).name[:200]
+        stem, suffix = _safe_upload_parts(name)
         is_image = validate_attachment(source, suffix)
-        dest = target_dir / f"{uuid4().hex}{suffix}"
+        dest = _unique_upload_dest(target_dir, stem, suffix)
         dest.write_bytes(source.read_bytes())
         out.append(
             {"name": name, "path": str(dest), "kind": "image" if is_image else "file"}
