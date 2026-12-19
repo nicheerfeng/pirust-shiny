@@ -293,6 +293,7 @@ kernel ← config / data ← agent ← transcript / ui ← state ← handlers / 
 - 配置读取按文件 mtime 缓存，界面渲染期不读磁盘；写入后 mtime 变化自动失效。
 - 单文件规模：`app.py` ≤ 100 行，层内文件 300–900 行；新增能力优先落在 `ui.py`、`transcript.py` 与事件层。
 - 界面按钮统一使用 `wbtn`（`primary` / `ghost` / `icon` / `danger`），不使用框架默认按钮样式。
+- 作为常驻悬浮 AI 窗嵌入其他 Shiny 多页应用时，见 [`examples/float_embed/`](examples/float_embed/README.md)（可独立拷贝的 `float_widget.{py,js,css}` 与最小双 Tab 演示壳 `demo_app.py`，主 `app.py` 保持零改动）。
 
 ---
 

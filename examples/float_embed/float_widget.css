@@ -1,0 +1,157 @@
+/* 通用 AI 悬浮窗样式（全量复用 --td-* Morandi 语义 Token，无硬编码色值） */
+
+.pr-float-btn {
+	position: fixed;
+	right: 20px;
+	bottom: 20px;
+	width: 40px;
+	height: 40px;
+	padding: 0;
+	display: grid;
+	place-items: center;
+	z-index: 1050;
+	border: 0;
+	border-radius: 999px;
+	background: var(--td-primary);
+	color: var(--td-on-primary);
+	opacity: 0.9;
+	box-shadow: var(--td-shadow-md);
+	cursor: grab;
+	touch-action: none;
+	transition: opacity 0.14s ease;
+}
+
+.pr-float-btn:hover {
+	opacity: 1;
+}
+
+.pr-float-btn:active {
+	cursor: grabbing;
+}
+
+.pr-float-btn svg {
+	display: block;
+	width: 18px;
+	height: 18px;
+	pointer-events: none;
+}
+
+/* 在 AI 完整工作台页签下自动隐藏悬浮球。 */
+html[data-pr-active-tab="ai"] #pr_float_btn {
+	display: none !important;
+}
+
+.pr-float-overlay {
+	position: fixed;
+	inset: 0;
+	z-index: 1040;
+	background: var(--td-modal-backdrop);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 20px;
+	box-sizing: border-box;
+}
+
+.pr-float-overlay[hidden] {
+	display: none !important;
+}
+
+.pr-float-dialog {
+	display: flex;
+	flex-direction: column;
+	width: min(1440px, calc(100vw - 48px));
+	height: calc(100dvh - 48px);
+	min-height: 0;
+	background: var(--td-surface);
+	border: 1px solid var(--td-border);
+	border-radius: var(--td-radius-lg);
+	box-shadow: var(--td-shadow-lg);
+	overflow: hidden;
+}
+
+.pr-float-header {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	height: 44px;
+	padding: 0 12px;
+	border-bottom: 1px solid var(--td-border);
+	background: var(--td-surface);
+	flex-shrink: 0;
+}
+
+.pr-float-title {
+	flex: 1;
+	min-width: 0;
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--td-text-soft);
+}
+
+.pr-float-expand {
+	height: 28px;
+	padding: 0 10px;
+	border: 1px solid var(--td-border);
+	border-radius: var(--td-radius-sm);
+	background: var(--td-surface);
+	color: var(--td-text-soft);
+	font-size: 12px;
+	cursor: pointer;
+}
+
+.pr-float-expand:hover {
+	border-color: var(--td-primary-border);
+	background: var(--td-primary-soft);
+	color: var(--td-primary-ink);
+}
+
+.pr-float-close {
+	width: 30px;
+	height: 30px;
+	padding: 0;
+	border: 0;
+	border-radius: var(--td-radius-sm);
+	background: transparent;
+	color: var(--td-muted);
+	font-size: 22px;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.pr-float-close:hover {
+	background: var(--td-surface-hover);
+	color: var(--td-text);
+}
+
+.pr-float-mount {
+	position: relative;
+	flex: 1 1 auto;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+}
+
+.pr-float-mount > .pr-root {
+	flex: 1 1 auto;
+	width: 100%;
+	height: 100%;
+	min-height: 0;
+}
+
+@media (max-width: 720px) {
+	.pr-float-overlay {
+		padding: 8px;
+	}
+
+	.pr-float-dialog {
+		width: 100%;
+		height: calc(100dvh - 16px);
+	}
+
+	.pr-float-btn {
+		right: 14px;
+		bottom: 14px;
+	}
+}
