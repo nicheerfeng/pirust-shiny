@@ -87,7 +87,8 @@
 				if (!meta || !Number.isFinite(startedAt)) return;
 				const steps = Number(box.getAttribute("data-step-count") || "0");
 				const tools = Number(box.getAttribute("data-tool-count") || "0");
-				const parts = [steps + " 个步骤"];
+				const parts = [];
+				if (steps > 0) parts.push(steps + " 个步骤");
 				if (tools > 0) parts.push(tools + " 次工具调用");
 				const elapsed = formatElapsed(Date.now() / 1000 - startedAt);
 				if (elapsed) parts.push("用时 " + elapsed);

@@ -20,8 +20,10 @@ from .config import remember
 from .data import (
     IMAGE_TYPES,
     delete_thread,
+    directory as thread_directory,
     export_json,
     export_markdown,
+    file_for_safe,
     read_thread_messages,
     rollback_last_user_turn,
     search_messages,
@@ -147,6 +149,23 @@ def register(wb: Workbench) -> None:
             await fork(wb, sid)
         elif action in {"export", "export_json"}:
             await export(wb, sid, as_json=action == "export_json")
+        elif action == "copy_path":
+            try:
+                row = get_thread(native_thread_id(sid))
+                session_path = file_for_safe(row)
+                if session_path is not None:
+                    await session.send_custom_message(
+                        "pr_copy_text", {"text": str(session_path.resolve())}
+                    )
+                    wb.notify("已复制会话路径")
+                else:
+                    folder = thread_directory(row)
+                    await session.send_custom_message(
+                        "pr_copy_text", {"text": str(folder.resolve())}
+                    )
+                    wb.notify("尚未生成存档文件，已复制会话目录")
+            except (ValueError, OSError) as exc:
+                wb.notify(f"复制会话路径失败：{exc}")
         elif action == "delete":
             try:
                 if wb.runtime.is_generating(sid):

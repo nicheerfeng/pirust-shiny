@@ -1999,10 +1999,12 @@
 }
 
 .pr-root .nb-msg-assistant .nb-msg-body {
-	background: var(--td-surface-muted);
+	width: 100%;
+	background: transparent;
 	color: var(--td-text);
-	border: 1px solid var(--td-border);
-	border-top-left-radius: 6px;
+	border: 0;
+	border-radius: 0;
+	padding: 2px 0;
 }
 
 /* 对标 Codev：底部统一消息操作栏（时间戳 / 复制反馈 / 终轮回撤 / 分叉） */

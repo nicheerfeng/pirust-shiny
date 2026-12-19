@@ -364,8 +364,27 @@
 		});
 
 		window.Shiny.addCustomMessageHandler("pr_copy_text", (msg) => {
-			if (msg.text && navigator.clipboard)
-				navigator.clipboard.writeText(msg.text);
+			var text = String(msg?.text || "");
+			if (!text) return;
+			// 非 HTTPS 部署环境（如内网/IP HTTP）下 navigator.clipboard 可能不可用，降级走 execCommand。
+			var fallback = () => {
+				try {
+					var ta = document.createElement("textarea");
+					ta.value = text;
+					ta.setAttribute("readonly", "readonly");
+					ta.style.position = "fixed";
+					ta.style.opacity = "0";
+					document.body.appendChild(ta);
+					ta.select();
+					document.execCommand("copy");
+					document.body.removeChild(ta);
+				} catch (_) {}
+			};
+			if (navigator.clipboard?.writeText) {
+				navigator.clipboard.writeText(text).catch(fallback);
+			} else {
+				fallback();
+			}
 		});
 		window.Shiny.addCustomMessageHandler("pr_compose_extra", (msg) => {
 			var node = document.querySelector(".pr-root .compose-context");

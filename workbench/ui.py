@@ -1959,6 +1959,14 @@ def build_app_ui(
             data_pr_thread_ctx_op="export_json",
             data_ctx_scope="both",
         ),
+        ui.tags.button(
+            pr_icon("copy"),
+            ui.span("复制会话路径", class_="pr-ft-ctx-label"),
+            type="button",
+            class_="pr-ft-ctx-item",
+            data_pr_thread_ctx_op="copy_path",
+            data_ctx_scope="both",
+        ),
         ui.div(class_="pr-ctx-sep", role="separator"),
         ui.tags.button(
             pr_icon("archive"),

@@ -19,6 +19,7 @@ from .api import attachment_url
 from .icons import icon_svg_html
 from .process_timeline import (
     build_turn_timeline,
+    format_duration_zh,
     normalize_tool_category,
     parse_args_dict,
     split_inline_thinking,
@@ -706,7 +707,30 @@ def _render_turn_process(
         ended_at=ended_at,
     )
     if not timeline["steps"]:
-        return ""
+        if not live:
+            return ""
+        started_attr = (
+            f' data-started-at="{_num(started_at):.3f}"'
+            if isinstance(started_at, (int, float))
+            else ""
+        )
+        elapsed_text = format_duration_zh(
+            max(0.0, now_epoch() - _num(started_at))
+            if isinstance(started_at, (int, float))
+            else 0.0
+        )
+        meta_wait = f"用时 {elapsed_text or '0秒'}"
+        return (
+            f'<div class="nb-turn-process is-live is-waiting" '
+            f'data-turn-id="{html.escape(turn_id)}"{started_attr} '
+            'data-step-count="0" data-tool-count="0">'
+            '<div class="nb-turn-process-summary">'
+            '<span class="nb-live-dot" aria-hidden="true"></span>'
+            '<span class="nb-turn-status">等待响应</span>'
+            f'<span class="nb-turn-meta" data-pr-timer-elapsed="1">{html.escape(meta_wait)}</span>'
+            "</div>"
+            "</div>"
+        )
 
     status = str(timeline["status"] or "done")
     state_text = str(timeline["state_text"] or "已完成")
@@ -891,7 +915,7 @@ def _render_chat(entry: dict[str, Any], *, is_last_user: bool = False) -> str:
     )
     meta_html = (
         f'<div class="nb-msg-meta"><span>{html.escape(label)}</span></div>'
-        if role != "user"
+        if role not in {"user", "assistant"}
         else ""
     )
     extra_cls = " is-media-only" if (role == "user" and not content.strip()) else ""
@@ -1315,6 +1339,24 @@ class ChatRuntime:
             )
         self.streamed_sessions.discard(sid)
         return entries_to_html([entries[-1]])
+
+    # 在发送瞬间登记未结算过程条目，保证等待 API 首包期间也能立即展示计时时间线。
+    def begin_process(self, sid: str, turn_id: object) -> None:
+        entries = self.message_cache.setdefault(sid, [])
+        if find_process_entry(entries, turn_id) is not None:
+            return
+        ts = now_epoch()
+        entries.append(
+            {
+                "kind": "process",
+                "turn_id": str(turn_id),
+                "steps": [],
+                "open": False,
+                "settled": False,
+                "started_at": ts,
+                "updated_at": ts,
+            }
+        )
 
     def append_process_event(
         self,

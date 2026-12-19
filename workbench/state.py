@@ -542,6 +542,7 @@ class Workbench:
         self.runtime.append_user_message(
             sid, text, turn_id, attachments=attachments
         )
+        self.runtime.begin_process(sid, turn_id)
         self.runtime.mark_generating(sid)
         task = asyncio.create_task(self.run_turn(sid, prompt, turn_id, attachments))
         self.runtime.task_cache[sid] = task
@@ -555,10 +556,10 @@ class Workbench:
     ) -> str | None:
         finalized = False
         try:
-            service = self.service(sid)
             await self.push_renderer(
                 "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
             )
+            service = self.service(sid)
             image_paths = [a["path"] for a in attachments if a.get("kind") == "image"]
             file_paths = [a["path"] for a in attachments if a.get("kind") != "image"]
             prompt = text
