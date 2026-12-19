@@ -975,7 +975,9 @@
 }
 
 .pr-root .chat-card .card-header {
-	min-height: 42px;
+	height: 44px;
+	min-height: 44px;
+	box-sizing: border-box;
 	display: grid;
 	grid-template-columns: minmax(0, 1fr) auto;
 	align-items: center;
@@ -1083,11 +1085,14 @@
 }
 
 .pr-root .skills-head {
+	height: 44px;
+	min-height: 44px;
+	box-sizing: border-box;
 	display: flex;
 	justify-content: space-between;
 	align-items: center;
 	gap: 8px;
-	padding: 10px 12px;
+	padding: 0 12px;
 	border-bottom: 1px solid var(--td-border);
 	background: var(--td-surface);
 }

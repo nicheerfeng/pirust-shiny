@@ -35,6 +35,19 @@ from .transcript import ChatRuntime, ThreadMeta
 TITLE = "选择项目目录"
 
 
+# 读取内嵌 logo 为 data URL，避免子路径部署或浮窗搬家时出现破图。
+def _logo_data_url() -> str:
+    svg_path = ASSET_DIR / "pi-rust-logo.svg"
+    try:
+        encoded = base64.b64encode(svg_path.read_bytes()).decode("ascii")
+        return f"data:image/svg+xml;base64,{encoded}"
+    except OSError:
+        return ""
+
+
+_LOGO_DATA_URL = _logo_data_url()
+
+
 # ── 控件 ──────────────────────────────────────────────────────────────────────
 
 
@@ -164,7 +177,7 @@ def thread_row(
         ui.div(
             ui.div(
                 ui.tags.img(
-                    src="www/images/pi-rust-logo.svg",
+                    src=_LOGO_DATA_URL,
                     alt="",
                     aria_hidden="true",
                     class_="thread-provider-icon",

@@ -1232,12 +1232,13 @@
 			const shell = document.querySelector(".pr-root .pr-shell");
 			if (!shell) return;
 			shell.dataset.sideMode = next;
-			for (const btn of shell.querySelectorAll("[data-pr-side-mode]")) {
+			// 兼容宿主将 .pr-sidebar 停靠在 .pr-shell 外部共享左栏的场景。
+			for (const btn of document.querySelectorAll(".pr-root [data-pr-side-mode]")) {
 				const active = btn.dataset.prSideMode === next;
 				btn.classList.toggle("is-active", active);
 				btn.setAttribute("aria-pressed", String(active));
 			}
-			for (const pane of shell.querySelectorAll("[data-pr-side-pane]")) {
+			for (const pane of document.querySelectorAll(".pr-root [data-pr-side-pane]")) {
 				const show = pane.dataset.prSidePane === next;
 				pane.hidden = !show;
 				if (show && window.jQuery) {
