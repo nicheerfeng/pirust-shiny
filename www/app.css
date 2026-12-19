@@ -132,6 +132,8 @@
 }
 
 .pr-root .bslib-submit-textarea-container > footer {
+	flex-wrap: wrap;
+	gap: 6px;
 	position: relative;
 	display: flex;
 	align-items: center;

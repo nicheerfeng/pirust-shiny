@@ -175,6 +175,30 @@
 .pr-root .pr-shell[data-folded="yes"] > #pr_side_grip { display: none; }
 .pr-root .pr-shell[data-folded="yes"] #pr_side_show { display: inline-flex; }
 .pr-root .pr-shell[data-dock="right"] #pr_side_hide { transform: scaleX(-1); }
+.pr-root .pr-shell[data-side-mode="chat"] #pr_split_handle { display: none !important; }
+
+/* 窄容器（如缩窄的浮窗 <= 720px）：自动收起侧栏，点 ☰ 临时以浮层抽屉展开。 */
+.pr-root .pr-shell[data-narrow="yes"] {
+	position: relative;
+	grid-template-columns: minmax(0, 1fr) !important;
+	grid-template-rows: minmax(0, 1fr) !important;
+	grid-template-areas: "main" !important;
+	column-gap: 0 !important;
+}
+.pr-root .pr-shell[data-narrow="yes"] > #pr_side_grip { display: none !important; }
+.pr-root .pr-shell[data-narrow="yes"] > .pr-sidebar { display: none !important; }
+.pr-root .pr-shell[data-narrow="yes"] #pr_side_show { display: inline-flex !important; }
+.pr-root .pr-shell[data-narrow="yes"][data-narrow-open="yes"] > .pr-sidebar {
+	display: flex !important;
+	position: absolute;
+	inset: 10px auto 10px 10px;
+	width: min(296px, calc(100% - 40px));
+	z-index: 60;
+	box-shadow: var(--td-shadow-lg);
+}
+.pr-root .pr-shell[data-narrow="yes"][data-narrow-open="yes"][data-dock="right"] > .pr-sidebar {
+	inset: 10px 10px 10px auto;
+}
 .pr-root .chat-card .card-header > .chat-head { grid-column: 1; grid-row: 1; }
 .pr-root .chat-card .card-header > .chat-head-tools {
 	grid-column: 2;
@@ -201,7 +225,8 @@
 /* 顶部双视图切换（对话 / 文件树） */
 .pr-root .pr-side-mode-bar {
 	display: grid;
-	grid-template-columns: 1fr 1fr;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+	align-items: center;
 	gap: 4px;
 	padding: 3px;
 	margin-bottom: 6px;
@@ -883,8 +908,17 @@
 	padding-top: 6px;
 }
 
+.pr-root .pr-side-hide-btn {
+	width: 26px;
+	height: 26px;
+	padding: 0;
+	justify-content: center;
+	border-radius: 6px;
+}
+
 .pr-root .pr-footer-settings-btn {
-	width: 100%;
+	flex: 1 1 auto;
+	min-width: 0;
 	justify-content: flex-start;
 }
 
@@ -993,11 +1027,13 @@
 }
 
 .pr-root .chat-card .card-body {
+	min-width: 0;
 	min-height: 0;
 	padding: 0;
 	display: grid;
 	grid-template-rows: minmax(0, 1fr) auto;
 	background: var(--td-surface);
+	overflow-x: hidden;
 }
 
 .pr-root .chat-card-title {
