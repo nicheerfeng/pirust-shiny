@@ -459,18 +459,19 @@ def save_cwd(cwd: str) -> None:
 
 
 def recent() -> dict:
-    """最近一次实际使用的模型与思考等级（新会话沿用）。"""
+    """最近一次实际使用的模型、思考等级与活跃线程（跨端同步沿用）。"""
     value = _document(DEFAULTS).get("recent")
     if not isinstance(value, dict):
-        return {"model": "", "thinking": ""}
+        return {"model": "", "thinking": "", "thread_id": ""}
     return {
         "model": str(value.get("model") or ""),
         "thinking": str(value.get("thinking") or ""),
+        "thread_id": str(value.get("thread_id") or ""),
     }
 
 
 def remember(model: str, thinking: str) -> None:
-    """记下最近使用的选择；空值不覆盖已有记录。"""
+    """记下最近使用的模型与思考等级；空值不覆盖已有记录，且保留 thread_id。"""
     current = recent()
     model = str(model or "").strip()
     thinking = str(thinking or "").strip()
@@ -482,6 +483,29 @@ def remember(model: str, thinking: str) -> None:
     data["recent"] = {
         "model": model or current["model"],
         "thinking": thinking or current["thinking"],
+        "thread_id": current["thread_id"],
+    }
+    save_object(DEFAULTS, data)
+
+
+# 读取最近一次阅读或编辑的真实线程 ID（跨端同步）。
+def recent_thread() -> str:
+    return recent()["thread_id"]
+
+
+# 持久化最近一次阅读或编辑的真实线程 ID；忽略草稿与空值，同值跳过写盘。
+def remember_thread(thread_id: str) -> None:
+    tid = str(thread_id or "").strip()
+    if not tid or tid.startswith("draft:"):
+        return
+    current = recent()
+    if tid == current["thread_id"]:
+        return
+    data = _document(DEFAULTS)
+    data["recent"] = {
+        "model": current["model"],
+        "thinking": current["thinking"],
+        "thread_id": tid,
     }
     save_object(DEFAULTS, data)
 

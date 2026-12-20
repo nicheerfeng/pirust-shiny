@@ -35,6 +35,8 @@ from .config import (
     projects,
     public_catalog,
     recent,
+    recent_thread,
+    remember_thread,
     resolve_model,
 )
 from .data import get as get_thread
@@ -415,6 +417,8 @@ class Workbench:
                 ui.update_select("pr_model", selected=row.model, session=self.session)
             if row.thinking and row.thinking != self.read_input("pr_effort"):
                 ui.update_select("pr_effort", selected=row.thinking, session=self.session)
+            with contextlib.suppress(OSError, ValueError):
+                await asyncio.to_thread(remember_thread, sid)
         if sid in self.runtime.loaded_sessions:
             await self.push_renderer(
                 "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
@@ -492,6 +496,8 @@ class Workbench:
         )
         self.active_sid.set(real)
         self.active_title.set(title)
+        with contextlib.suppress(OSError, ValueError):
+            await asyncio.to_thread(remember_thread, real)
         self.runtime.unmark_loading(sid)
         await self.push_renderer("remove", sid=sid)
         self.refresh_threads()
@@ -814,6 +820,27 @@ class Workbench:
             await reactive.flush()
         if not self._closed:
             await self.sync_client()
+            # 首次加载且尚未选中会话时，自动恢复上次阅读/编辑的线程（或回退到最新未归档线程）并落到底部。
+            if not self.read(self.active_sid):
+                target_sid = self._pick_restore_thread()
+                if target_sid:
+                    await self.activate(target_sid)
+
+    # 选择重载后默认打开的真实线程：优先 settings.json 记住的未归档线程，否则取最新更新的一条。
+    def _pick_restore_thread(self) -> str:
+        active_items = [
+            meta for meta in self.read(self.thread_list)
+            if meta.sid and not meta.sid.startswith("draft:")
+        ]
+        if not active_items:
+            return ""
+        remembered = ""
+        with contextlib.suppress(OSError, ValueError):
+            remembered = recent_thread()
+        if remembered and any(meta.sid == remembered for meta in active_items):
+            return remembered
+        latest = max(active_items, key=lambda meta: _int(meta.updated_at))
+        return latest.sid
 
     # 会话关闭后阻止后台任务继续提交 UI。
     def close(self) -> None:

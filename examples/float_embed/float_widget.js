@@ -42,19 +42,29 @@
 		}
 	}
 
-	// 将浮窗中的 .pr-root 放回原注释锚点，完整保留会话、草稿与 Shiny 绑定。
+	// 通过视口原子事务执行 DOM 搬家，统一保护浮球/×/Esc/展开全部入口。
+	function runPreservingViewport(fn) {
+		if (typeof window.PiRustAgent?.preserveViewport === "function") {
+			return window.PiRustAgent.preserveViewport(fn);
+		}
+		return fn();
+	}
+
+	// 将浮窗中的 .pr-root 放回原注释锚点，完整保留会话、视口位置、草稿与 Shiny 绑定。
 	function close() {
 		const overlay = getOverlay();
 		const mount = getMount();
 		if (!overlay || !mount) return;
-		const root = mount.querySelector(":scope > .pr-root");
-		if (root && anchor) {
-			anchor.replaceWith(root);
-			anchor = null;
-		}
-		overlay.hidden = true;
-		document.dispatchEvent(new CustomEvent("pr-float:close"));
-		window.PiRustAgent?.syncSidebarLayout?.();
+		runPreservingViewport(() => {
+			const root = mount.querySelector(":scope > .pr-root");
+			if (root && anchor) {
+				anchor.replaceWith(root);
+				anchor = null;
+			}
+			overlay.hidden = true;
+			document.dispatchEvent(new CustomEvent("pr-float:close"));
+			window.PiRustAgent?.syncSidebarLayout?.();
+		});
 		window.dispatchEvent(new Event("resize"));
 	}
 
@@ -65,25 +75,29 @@
 		const mount = getMount();
 		if (!overlay || !mount) return;
 		if (mount.querySelector(":scope > .pr-root")) {
-			overlay.hidden = false;
-			ensureDialogPosition();
-			window.PiRustAgent?.syncSidebarLayout?.();
-			requestAnimationFrame(() => window.PiRustAgent?.syncSidebarLayout?.());
+			runPreservingViewport(() => {
+				overlay.hidden = false;
+				ensureDialogPosition();
+				window.PiRustAgent?.syncSidebarLayout?.();
+				requestAnimationFrame(() => window.PiRustAgent?.syncSidebarLayout?.());
+			});
 			return;
 		}
 		const selector = btn?.dataset.prFloatSource || ".pr-root";
 		const root = document.querySelector(selector);
 		if (!root) return;
-		document.dispatchEvent(new CustomEvent("pr-float:before-open", { detail: { root } }));
-		anchor = document.createComment("pr-float-root-anchor");
-		root.replaceWith(anchor);
-		mount.appendChild(root);
-		overlay.hidden = false;
-		ensureDialogPosition();
-		window.PiRustAgent?.syncSidebarLayout?.();
-		requestAnimationFrame(() => window.PiRustAgent?.syncSidebarLayout?.());
+		runPreservingViewport(() => {
+			document.dispatchEvent(new CustomEvent("pr-float:before-open", { detail: { root } }));
+			anchor = document.createComment("pr-float-root-anchor");
+			root.replaceWith(anchor);
+			mount.appendChild(root);
+			overlay.hidden = false;
+			ensureDialogPosition();
+			window.PiRustAgent?.syncSidebarLayout?.();
+			requestAnimationFrame(() => window.PiRustAgent?.syncSidebarLayout?.());
+		});
 		window.dispatchEvent(new Event("resize"));
-		root.querySelector("#pr_chat_draft")?.focus();
+		root.querySelector("#pr_chat_draft")?.focus({ preventScroll: true });
 	}
 
 	document.addEventListener("click", (event) => {

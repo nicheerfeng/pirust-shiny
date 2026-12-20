@@ -1,6 +1,121 @@
 (() => {
 	const threads = new Map();
 	let registered = false;
+	let movingDepth = 0;
+	let restoring = false;
+	let restoreSeq = 0;
+	let visibilityObs = null;
+
+	function isViewportLocked() {
+		return movingDepth > 0 || restoring;
+	}
+
+	function activeThread() {
+		return [...threads.values()].find((item) => item.el.classList.contains("is-active")) || null;
+	}
+
+	// 严格判断线程视口是否对用户真实可见：排除隐藏浮窗、visibility:hidden 的后台页与 detach 态。
+	function isThreadVisuallyReadable(el) {
+		if (!el || !el.isConnected || !el.classList.contains("is-active") || el.clientHeight <= 0) {
+			return false;
+		}
+		if (el.closest("[hidden]")) {
+			return false;
+		}
+		return getComputedStyle(el).visibility !== "hidden";
+	}
+
+	// 仅在线程真实可见且非事务/恢复锁定期间，快照当前 scrollTop 与贴底状态。
+	function captureThreadViewport(state) {
+		if (!state || isViewportLocked() || !isThreadVisuallyReadable(state.el)) return false;
+		state.scrollTop = state.el.scrollTop;
+		state.followBottom = isNearBottom(state.el);
+		state.hasScrolled = true;
+		return true;
+	}
+
+	// 按内存状态应用目标视口：未滚动过或原本贴底则落底，否则精确还原 scrollTop（含真实顶部 0）。
+	function applyThreadViewport(state) {
+		if (!state || !isThreadVisuallyReadable(state.el)) return false;
+		if (!state.hasScrolled || state.followBottom) {
+			state.el.scrollTop = state.el.scrollHeight;
+		} else {
+			const maxTop = Math.max(0, state.el.scrollHeight - state.el.clientHeight);
+			state.el.scrollTop = Math.max(0, Math.min(state.scrollTop, maxTop));
+		}
+		refreshJumpButton(state);
+		return true;
+	}
+
+	// 在容器真正可见时按双帧稳定布局恢复阅读视口；不可见时不写入内存、直接退出。
+	function restoreViewport() {
+		const seq = ++restoreSeq;
+		const active = activeThread();
+		if (!active || !isThreadVisuallyReadable(active.el)) {
+			restoring = false;
+			return;
+		}
+		restoring = true;
+		const run = (frame) => {
+			if (seq !== restoreSeq) return;
+			const cur = activeThread();
+			if (!cur || !isThreadVisuallyReadable(cur.el)) {
+				restoring = false;
+				return;
+			}
+			applyThreadViewport(cur);
+			if (frame < 1) {
+				requestAnimationFrame(() => run(frame + 1));
+			} else {
+				restoring = false;
+			}
+		};
+		requestAnimationFrame(() => run(0));
+	}
+
+	// 无定时器原子搬家事务：先快照（仅可见时）-> 执行 DOM 搬家/切页 -> 仅在目标可见时双帧恢复。
+	function preserveViewport(fn) {
+		if (movingDepth === 0) {
+			captureThreadViewport(activeThread());
+		}
+		movingDepth += 1;
+		try {
+			return fn();
+		} finally {
+			movingDepth = Math.max(0, movingDepth - 1);
+			if (movingDepth === 0) {
+				restoreViewport();
+			}
+		}
+	}
+
+	// 兼容旧接口名，统一收敛到同一真实可见性判断与恢复事务。
+	function saveScrollState() {
+		captureThreadViewport(activeThread());
+	}
+	function restoreScrollState() {
+		restoreViewport();
+	}
+
+	// 监听浮窗与 AI 主页面的 hidden 切换：任何入口使其重新可见时自动还原视口。
+	function bindViewportVisibilityObserver() {
+		if (visibilityObs || typeof MutationObserver !== "function") return;
+		const targets = [
+			document.getElementById("ai_float_overlay"),
+			document.querySelector('.life-page[data-page="ai_agent"]'),
+		].filter(Boolean);
+		if (!targets.length) return;
+		visibilityObs = new MutationObserver(() => {
+			if (movingDepth > 0) return;
+			const cur = activeThread();
+			if (cur && isThreadVisuallyReadable(cur.el)) {
+				restoreViewport();
+			}
+		});
+		targets.forEach((node) => {
+			visibilityObs.observe(node, { attributes: true, attributeFilter: ["hidden"] });
+		});
+	}
 	const COMPOSE_ICONS = {
 		"hourglass-split":
 			'<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.5 15a.5.5 0 1 1 0-1h1v-1a4.5 4.5 0 0 1 2.557-4.06c.29-.139.443-.377.443-.59v-.7c0-.213-.154-.451-.443-.59A4.5 4.5 0 0 1 3.5 3V2h-1a.5.5 0 0 1 0-1h11a.5.5 0 0 1 0 1h-1v1a4.5 4.5 0 0 1-2.557 4.06c-.29.139-.443.377-.443.59v.7c0 .213.154.451.443.59A4.5 4.5 0 0 1 12.5 13v1h1a.5.5 0 0 1 0 1zm2-13v1c0 .537.12 1.045.337 1.5h6.326c.216-.455.337-.963.337-1.5V2zm3 6.35c0 .701-.478 1.236-1.011 1.492A3.5 3.5 0 0 0 4.5 13s.866-1.299 3-1.48zm1 0v3.17c2.134.181 3 1.48 3 1.48a3.5 3.5 0 0 0-1.989-3.158C8.978 9.586 8.5 9.052 8.5 8.351z"/></svg>',
@@ -143,11 +258,14 @@
 		el.className = "nb-thread";
 		el.dataset.sid = sid;
 		host.appendChild(el);
-		state = { el: el, scrollTop: 0, followBottom: true, streamEl: null };
-		// 用户自己滚动时停止跟随，并让「有新内容」浮标接管
+		state = { el: el, scrollTop: 0, hasScrolled: false, followBottom: true, streamEl: null };
+		// 仅在容器真实可见且非事务/恢复锁定期间记录阅读视口，避免 detach 归零污染内存记忆。
 		el.addEventListener(
 			"scroll",
 			() => {
+				if (isViewportLocked() || !isThreadVisuallyReadable(el)) return;
+				state.scrollTop = el.scrollTop;
+				state.hasScrolled = true;
 				state.followBottom = isNearBottom(el);
 				refreshJumpButton(state);
 			},
@@ -178,10 +296,7 @@
 		el.style.display = visible ? "flex" : "none";
 	}
 	function saveState(state) {
-		if (!state || !state.el || !state.el.classList.contains("is-active"))
-			return;
-		state.followBottom = isNearBottom(state.el);
-		state.scrollTop = state.el.scrollTop;
+		captureThreadViewport(state);
 	}
 	function switchThread(placeholder, sid, text) {
 		threads.forEach((state) => {
@@ -200,9 +315,7 @@
 		state.el.classList.add("is-active");
 		setPlaceholder(placeholder, "", false);
 		scrollTickerWindows(state.el);
-		requestAnimationFrame(() => {
-			state.el.scrollTop = state.scrollTop || state.el.scrollHeight;
-		});
+		restoreViewport();
 	}
 	function parseHtml(html) {
 		return new DOMParser().parseFromString(html || "", "text/html").body;
@@ -550,7 +663,13 @@
 			button.replaceChildren(icon);
 		}
 	}
-	window.PiRustAgent = { ...(window.PiRustAgent || {}), syncComposeUi };
+	window.PiRustAgent = {
+		...(window.PiRustAgent || {}),
+		syncComposeUi,
+		preserveViewport,
+		saveScrollState,
+		restoreScrollState,
+	};
 
 	function bindSkillPanel() {
 		if (document.body.dataset.prSkillsBound === "1") return;
@@ -592,6 +711,7 @@
 		if (registered) return;
 		autosizeComposer();
 		bindSkillPanel();
+		bindViewportVisibilityObserver();
 		if (!window.__prProcessTimer) {
 			window.__prProcessTimer = setInterval(refreshProcessTimers, 1000);
 		}
@@ -633,6 +753,7 @@
 			if (!msg.sid) return;
 			const state = ensureThread(msg.sid, host);
 			if (msg.op === "hydrate") {
+				const shouldFollow = !state.hasScrolled || state.followBottom;
 				const snapshot = captureDetailsState(state.el);
 				const box = parseHtml(msg.html);
 				hydratePendingMarkdown(box);
@@ -640,8 +761,14 @@
 				state.el.replaceChildren(...Array.from(box.childNodes));
 				state.streamEl = null;
 				scrollTickerWindows(state.el);
-				if (state.el.classList.contains("is-active") || state.followBottom)
-					scrollToBottom(state.el);
+				if (state.el.classList.contains("is-active")) {
+					if (shouldFollow) {
+						state.followBottom = true;
+						scrollToBottom(state.el);
+					} else {
+						restoreViewport();
+					}
+				}
 				return;
 			}
 			if (msg.op === "process_patch") {
