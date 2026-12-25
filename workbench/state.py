@@ -193,6 +193,7 @@ class Workbench:
 
     async def push_skill_catalog(self) -> None:
         cwd = str(self.read(self.project_cwd) or "")
+        entries = await asyncio.to_thread(list_skills, cwd)
         items = [
             {
                 "name": item.name,
@@ -202,7 +203,7 @@ class Workbench:
                 "sourceLabel": item.source_label,
                 "enabled": item.enabled,
             }
-            for item in list_skills(cwd)
+            for item in entries
         ]
         await self.session.send_custom_message("pr_skill_catalog", {"items": items})
 
@@ -363,7 +364,8 @@ class Workbench:
                 "queued_items": queued_rows,
             },
         )
-        await self.push_context_usage(sid)
+        if sid and not self._closed:
+            asyncio.create_task(self.push_context_usage(sid))
 
     # 计算当前输入栏的用量，仅在仍选中该会话时发送结果。
     async def push_context_usage(self, sid: str) -> None:
@@ -516,7 +518,8 @@ class Workbench:
         prompt: str | None = None,
     ) -> None:
         sid = await self.promote_draft(sid)
-        await self.activate(sid)
+        if self.read(self.active_sid) != sid or sid not in self.runtime.loaded_sessions:
+            await self.activate(sid)
         if self.runtime.thread_title(sid) in {"新会话", "New thread"}:
             title = " ".join(text.split())[:48] or "附件会话"
             meta = self.runtime.thread_meta.get(sid) or ThreadMeta(
@@ -537,8 +540,6 @@ class Workbench:
         self._launch_turn(sid, text, attachments, prompt if prompt is not None else text)
         self.touch_sidebar()
         await self.push_compose_state()
-        with contextlib.suppress(RuntimeError, ValueError):
-            await self.push_skill_catalog()
 
     # 原地启动回合；排队消息复用此入口，不切换用户当前会话。
     def _launch_turn(
@@ -562,9 +563,9 @@ class Workbench:
     ) -> str | None:
         finalized = False
         try:
-            await self.push_renderer(
-                "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
-            )
+            turn_block = self.runtime.turn_html(sid, turn_id)
+            if turn_block:
+                await self.push_renderer("append", sid=sid, html_block=turn_block)
             service = self.service(sid)
             image_paths = [a["path"] for a in attachments if a.get("kind") == "image"]
             file_items = [a for a in attachments if a.get("kind") != "image"]
@@ -735,13 +736,14 @@ class Workbench:
             except (ValueError, OSError, RuntimeError, SQLiteError) as exc:
                 refresh_error = f"（会话列表更新失败：{exc}）"
 
+        failure_html = ""
         async with reactive.lock():
             if self.runtime.task_cache.get(sid) is not task:
                 return
             self.runtime.task_cache.pop(sid, None)
             if failure is not None:
                 self.queued.pop(sid, None)
-                self.runtime.finalize_assistant(sid, failure, turn_id)
+                failure_html = self.runtime.finalize_assistant(sid, failure, turn_id)
             self.runtime.settle_process(sid, turn_id)
             self.runtime.unmark_generating(sid)
             # 读取索引期间若其他交互已更新列表，不用旧快照覆盖。
@@ -768,8 +770,13 @@ class Workbench:
             return
         if sid in self.runtime.loaded_sessions and sid not in self.runtime.task_cache:
             await self.push_renderer(
-                "hydrate", sid=sid, html_block=self.runtime.session_html(sid)
+                "process_patch",
+                sid=sid,
+                turn_id=turn_id,
+                html_block=self.runtime.turn_process_html(sid, turn_id),
             )
+            if failure_html:
+                await self.push_renderer("finalize", sid=sid, html_block=failure_html)
         await self.push_compose_state()
 
     # ── 启动与懒加载同步 ──────────────────────────────────────────────────────

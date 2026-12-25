@@ -410,6 +410,9 @@
 		if (state.streamEl && state.streamEl.isConnected) state.streamEl.remove();
 		const box = parseHtml(html);
 		hydratePendingMarkdown(box);
+		if (box.querySelector(".nb-msg-user")) {
+			state.el.querySelectorAll("[data-chat-rollback]").forEach((btn) => btn.remove());
+		}
 		while (box.firstChild) state.el.appendChild(box.firstChild);
 		state.streamEl = null;
 		scrollTickerWindows(state.el);

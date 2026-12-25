@@ -510,9 +510,9 @@ def _render_target_html(desc: dict[str, Any]) -> str:
 
 def _render_tool_detail_block(desc: dict[str, Any]) -> str:
     blocks: list[str] = []
-    diff_text = plain_text(desc.get("diff_text") or "", 6000)
-    args_text = plain_text(desc.get("args_text") or "", 4000)
-    result_text = plain_text(desc.get("result_text") or "", 6000)
+    diff_text = plain_text(desc.get("diff_text") or "", 2400)
+    args_text = plain_text(desc.get("args_text") or "", 1000)
+    result_text = plain_text(desc.get("result_text") or "", 1600)
     if diff_text.strip():
         blocks.append(f'<pre class="nb-step-diff">{html.escape(diff_text)}</pre>')
     if args_text.strip():
@@ -591,7 +591,7 @@ def _render_timeline_step(step: dict[str, Any]) -> str:
     if kind == "thinking":
         label = "思考中" if step.get("pending") else "已思考"
         preview = str(step.get("preview") or "")
-        content = str(step.get("content") or "")
+        content = plain_text(step.get("content") or "", 2400)
         cls = "nb-step-row nb-step-thinking" + (
             " is-pending" if step.get("pending") else ""
         )
@@ -699,12 +699,14 @@ def _render_turn_process(
     live: bool,
     started_at: float | None,
     ended_at: float | None,
+    compact: bool = False,
 ) -> str:
     timeline = build_turn_timeline(
         raw_steps,
         live=live,
         started_at=started_at,
         ended_at=ended_at,
+        compact=compact_process,
     )
     if not timeline["steps"]:
         if not live:
@@ -744,6 +746,19 @@ def _render_turn_process(
     base_tools = int(timeline["tool_count"] or 0)
     dot_html = '<span class="nb-live-dot" aria-hidden="true"></span>' if live else ""
     chevron_html = f'<span class="nb-turn-chevron">{icon_svg_html("chevron-right")}</span>'
+
+    # 较早的历史已结束回合仅渲染紧凑过程摘要，避免单会话数百条工具日志撑爆 WebSocket 帧上限。
+    if compact and not live:
+        return (
+            f'<div class="nb-turn-process is-{html.escape(status)}" '
+            f'data-turn-id="{html.escape(turn_id)}" '
+            f'data-step-count="{base_steps}" data-tool-count="{base_tools}">'
+            '<div class="nb-turn-process-summary">'
+            f'<span class="nb-turn-status">{html.escape(state_text)}</span>'
+            f'<span class="nb-turn-meta">{html.escape(meta_text)}</span>'
+            "</div>"
+            "</div>"
+        )
 
     steps_html = "".join(_render_timeline_step(step) for step in timeline["steps"])
     ticker_html = (
@@ -998,6 +1013,7 @@ def _render_turn(
     entries: list[dict[str, Any]],
     *,
     last_user_entry: dict[str, Any] | None = None,
+    compact_process: bool = False,
 ) -> str:
     # 功能：按单一回合渲染 User -> Process Timeline(含 Live Ticker) -> Final Answer -> 本轮写入。
     process_entries = [
@@ -1027,6 +1043,7 @@ def _render_turn(
         live=live,
         started_at=started_at,
         ended_at=ended_at,
+        compact=compact_process,
     )
 
     body_parts: list[str] = [
@@ -1097,6 +1114,8 @@ def entries_to_html(entries: list[dict[str, Any]]) -> str:
             grouped[turn_id] = []
             blocks.append(("turn", turn_id))
         grouped[turn_id].append(entry)
+    turn_blocks = [value for kind, value in blocks if kind == "turn"]
+    keep_detail_turns = set(turn_blocks[-4:])
     parts: list[str] = []
     for kind, value in blocks:
         if kind == "turn":
@@ -1105,6 +1124,7 @@ def entries_to_html(entries: list[dict[str, Any]]) -> str:
                     str(value),
                     grouped.get(str(value), []),
                     last_user_entry=last_user_entry,
+                    compact_process=value not in keep_detail_turns,
                 )
             )
         else:
@@ -1194,6 +1214,31 @@ class ChatRuntime:
 
     def session_html(self, sid: str) -> str:
         return entries_to_html(self.message_cache.get(sid, []))
+
+    # 仅渲染单个回合的 HTML（用于新回合增量 append，避免每次发送重传整段历史）。
+    def turn_html(self, sid: str, turn_id: object) -> str:
+        all_entries = self.message_cache.get(sid, [])
+        entries = [
+            e
+            for e in all_entries
+            if str(e.get("turn_id") or "") == str(turn_id)
+        ]
+        if not entries:
+            return ""
+        last_user_entry = next(
+            (
+                e
+                for e in reversed(all_entries)
+                if str(e.get("kind") or "chat") != "process"
+                and str(e.get("role") or "") == "user"
+            ),
+            None,
+        )
+        return _render_turn(
+            str(turn_id),
+            entries,
+            last_user_entry=last_user_entry,
+        )
 
     def turn_process_html(self, sid: str, turn_id: object) -> str:
         """只重绘当前 turn 的过程区块，供前端增量 patch 保留用户折叠状态。"""
